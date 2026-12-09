@@ -14,7 +14,7 @@
 /*
 # Overhaulded Task Switcher  
 
-A modern, fluid and highly visual replacement for the native Windows Alt+Tab experience.
+A modern, fluid and highly visual carousel replacement for the native Windows Alt+Tab experience.
  
 Built from scratch in native C++ as a project to explore Windows APIs, graphics, animation systems and desktop customization. You can also see the original [GITHUB REPOSITORY](https://github.com/IMiloDev/OverhauldedWin) to send me issues.
 
@@ -22,15 +22,15 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 ### Carousel
 ![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/task-manager.png)
 
-### Grid
-![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/grid.png)
-
 ## Features
+
+- Single Overhaulded carousel layout
 
 - Modern horizontal task switcher interface
 - App grouping by application/process
 - Real DWM window previews
 - Dynamic Obsidian visual system
+- GPU-composited Frosted Glass backdrop
 - Rounded cards with subtle downward shadows
 - Floating task switcher surface
 - Fluid opening animation
@@ -47,7 +47,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 - Lightweight native C++ implementation
 - Background execution for fast activation
 
-### Another Features
+### Additional features
 
 - Visual continuity between selections
 - Smoothest carousel-style navigation
@@ -1461,6 +1461,7 @@ static const UINT_PTR kActivationRetryTimerId = 2;
 static const UINT kActivationRetryMs = 50;
 static const int kMaxActivationRetries = 20;
 static const ULONGLONG kActivationRestoreWaitMaxMs = 3000;
+static const ULONGLONG kActivationRestoreTransitionHoldMs = 500;
 static bool g_modifierReleasePolling = false;
 static int g_modifierReleaseCount = 0;
 static HWND g_inputActivationTarget = nullptr;
@@ -1468,6 +1469,7 @@ static int g_inputActivationRetryCount = 0;
 static BOOL g_inputActivationLastSetForegroundResult = FALSE;
 static bool g_inputActivationRestorePending = false;
 static ULONGLONG g_inputActivationRestoreStartTick = 0;
+static ULONGLONG g_inputActivationRestoredTick = 0;
 static BOOL g_inputActivationLastRestoreRequestResult = FALSE;
 static DWORD g_inputActivationLastRestoreError = ERROR_SUCCESS;
 static HWND g_restoreTransitionTarget = nullptr;
@@ -3302,6 +3304,23 @@ static void ApplySelectorVisuals(HWND hwnd)
     DWORD preference = kDwmCornerPreferenceDoNotRound;
     g_dwmSetWindowAttribute(hwnd, kDwmWindowCornerPreference,
                             &preference, sizeof(preference));
+}
+
+static void DisableSelectorGlassForSelectionExpansion(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || !LoadDwmFunctions() || !g_dwmApi)
+        return;
+
+    typedef HRESULT (WINAPI* DwmExtendFrameIntoClientAreaFn)(HWND, const MARGINS*);
+    DwmExtendFrameIntoClientAreaFn pDwmExtendFrameIntoClientArea =
+        reinterpret_cast<DwmExtendFrameIntoClientAreaFn>(
+            GetProcAddress(g_dwmApi, "DwmExtendFrameIntoClientArea"));
+    if (!pDwmExtendFrameIntoClientArea)
+        return;
+
+    const MARGINS noGlassMargins = { 0, 0, 0, 0 };
+    if (SUCCEEDED(pDwmExtendFrameIntoClientArea(hwnd, &noGlassMargins)))
+        g_dwmGlassEnabled = false;
 }
 
 static HICON GetApplicationIcon(HWND hwnd, const std::wstring& processPath, bool* outOwnIcon)
@@ -5910,12 +5929,9 @@ static void StartSelectionExpansion(HWND target, bool targetWasMinimized)
     g_uiTabDown = false;
     g_tabRepeatStarted = false;
     KillTimer(g_selector, kTabRepeatTimerId);
-    const bool wasFullscreenBackdrop = IsFullscreenBackdropActive();
     HideFullscreenBackdrop(true);
-    if (wasFullscreenBackdrop)
-    {
-        ApplySelectorVisuals(g_selector);
-    }
+    g_frostedBackdrop.Hide();
+    // Keep DWM glass enabled so the selector remains transparent during expansion.
     g_backgroundSpotlightActive = false;
     UiSetInteractive(false);
     g_selectorAnimation = SelectorAnimationState::SelectionExpansion;
@@ -5962,6 +5978,7 @@ static void UpdateSelectionExpansion()
         g_selectionExpansionRect = LerpRect(g_selectionExpansionStartRect,
                                              g_selectionExpansionDestinationRect,
                                              eased);
+        UpdateThumbnailSlots();
         if (raw >= 1.0f)
             g_selectionExpansionFinishPending = true;
     }
@@ -5998,6 +6015,7 @@ static void UpdateSelectionExpansion()
             activationWaitMs >= kSelectionActivationWaitMaxMs;
         if (!targetFrameSettled && !activationTimedOut)
         {
+            UpdateThumbnailSlots();
             UpdateSelectorSurfaceTransform();
             UpdateSelectorControls();
             return;
@@ -6343,7 +6361,11 @@ static void RunFrame()
         UpdateWindow(g_selector);
     }
 
-    if (IsFrostedBackgroundActive() && g_frostedBackdrop.IsReady())
+    if (IsSelectionExpansionActive())
+    {
+        g_frostedBackdrop.Hide();
+    }
+    else if (IsFrostedBackgroundActive() && g_frostedBackdrop.IsReady())
     {
         g_frostedBackdrop.SetOpacity(g_sceneOpacity);
         g_frostedBackdrop.SyncGeometry(
@@ -8099,6 +8121,7 @@ static void EndRestoreWithoutDwmTransition(HWND target)
     g_restoreTransitionTarget = nullptr;
     g_restoreTransitionPreviousValue = FALSE;
     g_restoreTransitionOverrideActive = false;
+    g_inputActivationRestoredTick = 0;
 }
 
 using SwitchToThisWindowFn = VOID (WINAPI*)(HWND, BOOL);
@@ -8209,18 +8232,13 @@ static bool TryActivateWindowOnInputThread(HWND target)
 
     g_inputActivationLastSetForegroundResult = SetForegroundWindow(target);
     if (GetForegroundWindow() == target)
-    {
-        EndRestoreWithoutDwmTransition(target);
         return true;
-    }
 
     SetWindowPos(target, HWND_TOP, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                      SWP_ASYNCWINDOWPOS);
     g_inputActivationLastSetForegroundResult = SetForegroundWindow(target);
-    const bool activated = GetForegroundWindow() == target;
-    EndRestoreWithoutDwmTransition(target);
-    return activated;
+    return GetForegroundWindow() == target;
 }
 
 static void ActivateWindowOnInputThread(HWND control, HWND target)
@@ -8232,6 +8250,7 @@ static void ActivateWindowOnInputThread(HWND control, HWND target)
     g_inputActivationRetryCount = 0;
     g_inputActivationRestorePending = false;
     g_inputActivationRestoreStartTick = 0;
+    g_inputActivationRestoredTick = 0;
     g_inputActivationLastRestoreRequestResult = FALSE;
     g_inputActivationLastRestoreError = ERROR_SUCCESS;
 
@@ -8254,6 +8273,7 @@ static void ActivateWindowOnInputThread(HWND control, HWND target)
             g_inputActivationTarget = nullptr;
             g_inputActivationRestorePending = false;
             g_inputActivationRestoreStartTick = 0;
+            g_inputActivationRestoredTick = 0;
         }
         return;
     }
@@ -8279,6 +8299,7 @@ static void InputRetryActivation(HWND control)
         g_inputActivationRetryCount = 0;
         g_inputActivationRestorePending = false;
         g_inputActivationRestoreStartTick = 0;
+        g_inputActivationRestoredTick = 0;
         KillTimer(control, kActivationRetryTimerId);
         return;
     }
@@ -8296,6 +8317,7 @@ static void InputRetryActivation(HWND control)
         g_inputActivationRetryCount = 0;
         g_inputActivationRestorePending = false;
         g_inputActivationRestoreStartTick = 0;
+        g_inputActivationRestoredTick = 0;
         KillTimer(control, kActivationRetryTimerId);
         return;
     }
@@ -8304,13 +8326,31 @@ static void InputRetryActivation(HWND control)
     {
         g_inputActivationRestorePending = false;
         g_inputActivationRestoreStartTick = 0;
+        g_inputActivationRestoredTick = 0;
     }
 
     if (TryActivateWindowOnInputThread(target))
     {
+        if (g_restoreTransitionOverrideActive &&
+            g_restoreTransitionTarget == target)
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (!g_inputActivationRestoredTick)
+            {
+                g_inputActivationRestoredTick = now;
+                return;
+            }
+            if (now - g_inputActivationRestoredTick <
+                kActivationRestoreTransitionHoldMs)
+                return;
+            EndRestoreWithoutDwmTransition(target);
+        }
+
         g_inputActivationTarget = nullptr;
         g_inputActivationRetryCount = 0;
         g_inputActivationRestorePending = false;
+        g_inputActivationRestoreStartTick = 0;
+        g_inputActivationRestoredTick = 0;
         KillTimer(control, kActivationRetryTimerId);
         return;
     }
@@ -8324,6 +8364,7 @@ static void InputRetryActivation(HWND control)
         g_inputActivationRetryCount = 0;
         g_inputActivationRestorePending = false;
         g_inputActivationRestoreStartTick = 0;
+        g_inputActivationRestoredTick = 0;
         KillTimer(control, kActivationRetryTimerId);
     }
 }
@@ -8652,7 +8693,8 @@ static void UiHandleSettingsChanged()
     }
     if (g_selector && IsWindow(g_selector))
     {
-        if (IsSelectorActive() && IsFrostedBackgroundActive())
+        if (IsSelectorActive() && IsFrostedBackgroundActive() &&
+            !IsSelectionExpansionActive())
         {
             if (g_frostedBackdrop.Prepare(g_selector, g_frostedBlurAmount))
             {
