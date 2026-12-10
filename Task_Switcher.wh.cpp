@@ -14,7 +14,7 @@
 /*
 # Overhaulded Task Switcher  
 
-A modern, fluid and highly visual carousel replacement for the native Windows Alt+Tab experience.
+A modern, fluid and highly visual replacement for the native Windows Alt+Tab experience.
  
 Built from scratch in native C++ as a project to explore Windows APIs, graphics, animation systems and desktop customization. You can also see the original [GITHUB REPOSITORY](https://github.com/IMiloDev/OverhauldedWin) to send me issues.
 
@@ -22,15 +22,15 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 ### Carousel
 ![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/task-manager.png)
 
-## Features
+### Grid
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/grid.png)
 
-- Single Overhaulded carousel layout
+## Features
 
 - Modern horizontal task switcher interface
 - App grouping by application/process
 - Real DWM window previews
 - Dynamic Obsidian visual system
-- GPU-composited Frosted Glass backdrop
 - Rounded cards with subtle downward shadows
 - Floating task switcher surface
 - Fluid opening animation
@@ -47,7 +47,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 - Lightweight native C++ implementation
 - Background execution for fast activation
 
-### Additional features
+### Another Features
 
 - Visual continuity between selections
 - Smoothest carousel-style navigation
