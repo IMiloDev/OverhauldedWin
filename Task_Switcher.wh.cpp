@@ -12,48 +12,14 @@
 // ==/WindhawkMod==
 // ==WindhawkModReadme==
 /*
-# Overhaulded Task Switcher
+# Overhaulded Task Switcher  
 
-A modern, fluid and highly visual carousel replacement for the native Windows Alt+Tab experience.
-
+A modern, fluid and highly visual replacement for the native Windows Alt+Tab experience.
+ 
 Built from scratch in native C++ as a project to explore Windows APIs, graphics, animation systems and desktop customization. You can also see the original [GITHUB REPOSITORY](https://github.com/IMiloDev/OverhauldedWin) to send me issues.
 
-## Screenshot
-### Carousel
+## Screenshot 
 ![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/task-manager.png)
-
-## Features
-
-- Single Overhaulded carousel layout
-
-- Modern horizontal task switcher interface
-- App grouping by application/process
-- Real DWM window previews
-- Dynamic Obsidian visual system
-- GPU-composited Frosted Glass backdrop
-- Rounded cards with subtle downward shadows
-- Floating task switcher surface
-- Fluid opening animation
-- Smooth horizontal navigation
-- Interruptible navigation animations
-- Subtle center-card snap animation
-- Hover interactions
-- Window closing
-- Resolution-aware UI scaling
-- High-DPI support
-- Alt + Tab support
-- Alt + Shift + Tab support
-- AltGr + Tab support
-- Lightweight native C++ implementation
-- Background execution for fast activation
-
-### Additional features
-
-- Visual continuity between selections
-- Smoothest carousel-style navigation
-- Real window previews
-- Subtle depth and lighting
-- Fast activation through background execution
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
@@ -85,14 +51,6 @@ The central visualizer remains fixed while the cards move through the carousel, 
 ### Window Close
 
 ![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/window-close.webp)
-
-## Background Execution
-
-Overhaulded remains prepared in the background instead of creating the entire task-switcher interface from scratch every time Alt+Tab is pressed.
-
-This allows the selector to appear immediately while keeping the visual opening animation smooth.
-
-The architecture separates Explorer's shell-hotkey forwarding, modifier-state polling, selector-window keyboard handling, and UI/rendering. The Explorer hook only forwards the hotkey; rendering and window management run on the switcher's UI thread.
 
 ---
 
