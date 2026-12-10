@@ -14,7 +14,7 @@
 /*
 # Overhaulded Task Switcher  
 
-A modern, fluid and highly visual replacement for the native Windows Alt+Tab experience.
+A modern, fluid and highly visual carousel replacement for the native Windows Alt+Tab experience.
  
 Built from scratch in native C++ as a project to explore Windows APIs, graphics, animation systems and desktop customization. You can also see the original [GITHUB REPOSITORY](https://github.com/IMiloDev/OverhauldedWin) to send me issues.
 
@@ -22,15 +22,15 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 ### Carousel
 ![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/task-manager.png)
 
-### Grid
-![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/grid.png)
-
 ## Features
+
+- Single Overhaulded carousel layout
 
 - Modern horizontal task switcher interface
 - App grouping by application/process
 - Real DWM window previews
 - Dynamic Obsidian visual system
+- GPU-composited Frosted Glass backdrop
 - Rounded cards with subtle downward shadows
 - Floating task switcher surface
 - Fluid opening animation
@@ -47,7 +47,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 - Lightweight native C++ implementation
 - Background execution for fast activation
 
-### Another Features
+### Additional features
 
 - Visual continuity between selections
 - Smoothest carousel-style navigation
@@ -1442,6 +1442,8 @@ static const UINT WM_UI_MOUSE_WHEEL = WM_APP + 9;
 static const UINT WM_UI_SETTINGS = WM_APP + 10;
 static const UINT WM_IN_MOUSEHOOK = WM_APP + 20;
 static const UINT WM_IN_ACTIVATE = WM_APP + 21;
+static const UINT WM_IN_BEGIN_SELECTION_TRANSITION = WM_APP + 22;
+static const UINT WM_IN_END_SELECTION_TRANSITION = WM_APP + 23;
 
 static const LPARAM kUiOpenShift = 1;
 static const LPARAM kUiOpenFromHotkey = 2;
@@ -1687,6 +1689,7 @@ static void EmergencyCloseSelector();
 static void StartSelectorClose(HWND target);
 static void StartSelectionExpansion(HWND target, bool targetWasMinimized);
 static void UpdateSelectionExpansion();
+static bool RequestSelectionTransitionDwmSuppression(HWND target, bool enabled);
 static bool IsSelectionExpansionActive();
 static void UpdateSelectorMotion();
 static void UpdateCarouselAnimation(HWND hwnd);
@@ -5794,6 +5797,12 @@ static void StartSelectionExpansion(HWND target, bool targetWasMinimized)
         HideSelectorAndActivateWindow(target, true);
         return;
     }
+
+    if (targetWasMinimized)
+    {
+        HideSelectorAndActivateWindow(target, true);
+        return;
+    }
     HMONITOR monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitorInfo = {};
     monitorInfo.cbSize = sizeof(monitorInfo);
@@ -5882,6 +5891,15 @@ static void StartSelectionExpansion(HWND target, bool targetWasMinimized)
                 targetWindowRect = monitorInfo.rcWork;
         }
     }
+    RECT initialWorkRect = monitorInfo.rcWork;
+    RECT initialSelectorClientRect = {};
+    GetClientRect(g_selector, &initialSelectorClientRect);
+    RECT initialDestinationRect = {
+        targetWindowRect.left - selectorClientOrigin.x,
+        targetWindowRect.top - selectorClientOrigin.y,
+        targetWindowRect.right - selectorClientOrigin.x,
+        targetWindowRect.bottom - selectorClientOrigin.y };
+
     RECT expansionSourceRect = preview;
     if (selectedSlot >= 0 && selectedSlot < kMaxCarouselSlots)
     {
@@ -5902,6 +5920,9 @@ static void StartSelectionExpansion(HWND target, bool targetWasMinimized)
         HideSelectorAndActivateWindow(target, true);
         return;
     }
+    if (targetWasMinimized && IsIconic(target))
+        RequestSelectionTransitionDwmSuppression(target, true);
+
     g_selectionExpansionActive = true;
     g_selectionExpansionFinishPending = false;
     g_selectionActivationRequested = false;
@@ -5959,8 +5980,17 @@ static void StartSelectionExpansion(HWND target, bool targetWasMinimized)
             targetWindowRect.bottom - clientAfterOrigin.y };
         g_selectionExpansionRect = g_selectionExpansionStartRect;
     }
+    RECT postResizeSelectorRect = {};
+    GetWindowRect(g_selector, &postResizeSelectorRect);
+
     g_selectionExpansionDurationMs = CalculateSelectionExpansionDurationMs();
     g_selectionExpansionStart = FrameClockNow();
+    if (targetWasMinimized && IsIconic(target))
+    {
+        g_selectionActivationRequested = true;
+        g_selectionActivationRequestTick = 0;
+        ActivateWindow(target);
+    }
     UpdateSelectorSurfaceTransform();
     UpdateThumbnailSlots();
     RequestFrame();
@@ -5988,9 +6018,10 @@ static void UpdateSelectionExpansion()
         if (!g_selectionActivationRequested)
         {
             g_selectionActivationRequested = true;
-            g_selectionActivationRequestTick = GetTickCount64();
             ActivateWindow(target);
         }
+        if (!g_selectionActivationRequestTick)
+            g_selectionActivationRequestTick = GetTickCount64();
 
         const ULONGLONG now = GetTickCount64();
         const ULONGLONG activationWaitMs =
@@ -6026,6 +6057,7 @@ static void UpdateSelectionExpansion()
         g_selectionActivationRequestTick = 0;
         g_selectionTargetReadyTick = 0;
         g_selectionExpansionTargetWasMinimized = false;
+        RequestSelectionTransitionDwmSuppression(target, false);
         InterlockedExchange(&g_selectionTransitionActive, 0);
         g_selectionExpansionTarget = nullptr;
         g_pendingActivationTarget = nullptr;
@@ -7798,6 +7830,7 @@ static void HideSelectorForSession()
     g_cardExitTarget = nullptr;
     g_cardExitIdentity = {};
     g_cardExitShouldCloseTarget = false;
+    RequestSelectionTransitionDwmSuppression(g_selectionExpansionTarget, false);
     g_selectionExpansionActive = false;
     g_selectionExpansionFinishPending = false;
     g_selectionActivationRequested = false;
@@ -8124,6 +8157,22 @@ static void EndRestoreWithoutDwmTransition(HWND target)
     g_inputActivationRestoredTick = 0;
 }
 
+static bool RequestSelectionTransitionDwmSuppression(HWND target, bool enabled)
+{
+    if (!target)
+        return false;
+
+    HWND control = g_inputControlWnd;
+    if (!control || !IsWindow(control))
+        return false;
+
+    const UINT message = enabled
+        ? WM_IN_BEGIN_SELECTION_TRANSITION
+        : WM_IN_END_SELECTION_TRANSITION;
+    return SendMessageW(control, message,
+        reinterpret_cast<WPARAM>(target), 0) != FALSE;
+}
+
 using SwitchToThisWindowFn = VOID (WINAPI*)(HWND, BOOL);
 
 static SwitchToThisWindowFn GetSwitchToThisWindowProc()
@@ -8408,6 +8457,7 @@ static void CancelSelection()
     if (IsSelectionExpansionActive())
     {
         HWND restore = FocusRestoreTarget();
+        RequestSelectionTransitionDwmSuppression(g_selectionExpansionTarget, false);
         g_selectionExpansionActive = false;
         InterlockedExchange(&g_selectionTransitionActive, 0);
         g_selectionExpansionTarget = nullptr;
@@ -9037,6 +9087,14 @@ static LRESULT CALLBACK InputControlProc(HWND hwnd, UINT message, WPARAM wParam,
     {
         InputHandleForwardedHotkey(wParam);
         return 0;
+    }
+    if (message == WM_IN_BEGIN_SELECTION_TRANSITION)
+        return BeginRestoreWithoutDwmTransition(
+            reinterpret_cast<HWND>(wParam)) ? TRUE : FALSE;
+    if (message == WM_IN_END_SELECTION_TRANSITION)
+    {
+        EndRestoreWithoutDwmTransition(reinterpret_cast<HWND>(wParam));
+        return TRUE;
     }
     if (message == WM_TIMER && wParam == kModifierReleasePollTimerId)
     {
