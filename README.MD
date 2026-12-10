@@ -68,14 +68,6 @@ The central visualizer remains fixed while the cards move through the carousel, 
 
 ![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/window-close.webp)
 
-## Background Execution
-
-Overhaulded remains prepared in the background instead of creating the entire task-switcher interface from scratch every time Alt+Tab is pressed.
-
-This allows the selector to appear immediately while keeping the visual opening animation smooth.
-
-The architecture separates Explorer's shell-hotkey forwarding, modifier-state polling, selector-window keyboard handling, and UI/rendering. The Explorer hook only forwards the hotkey; rendering and window management run on the switcher's UI thread.
-
 ---
 
 
