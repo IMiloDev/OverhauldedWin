@@ -7,36 +7,6 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 ## Screenshot
 ![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/task-manager.png)
 
-## Features
-
-- Modern horizontal task switcher interface
-- App grouping by application/process
-- Real DWM window previews
-- Dynamic Obsidian visual system
-- Rounded cards with subtle downward shadows
-- Floating task switcher surface
-- Fluid opening animation
-- Smooth horizontal navigation
-- Interruptible navigation animations
-- Subtle center-card snap animation
-- Hover interactions
-- Window closing
-- Resolution-aware UI scaling
-- High-DPI support
-- Alt + Tab support
-- Alt + Shift + Tab support
-- AltGr + Tab support
-- Lightweight native C++ implementation
-- Background execution for fast activation
-
-### Another Features
-
-- Visual continuity between selections
-- Smoothest carousel-style navigation
-- Real window previews
-- Subtle depth and lighting
-- Fast activation through background execution
-
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
 ## Design
