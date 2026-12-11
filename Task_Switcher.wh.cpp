@@ -65,7 +65,6 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `Alt + Tab` + release `Alt`                  | Activate the selected window  |
 | `Alt + Tab` + arrows                         | Navigate through the selector |
 | `AltGr + Tab` + arrows                       | Navigate through the selector |
-| `Middle mouse Button`                        | Extra navigate                |
 
 ## What's New in 1.3.3
 
