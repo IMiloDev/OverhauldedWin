@@ -49,9 +49,9 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `Alt + Shift + Tab`                          | Move to the previous window   |
 | `AltGr + Tab`                                | Move to the next window       |
 | `Alt + Tab` + release `Alt`                  | Activate the selected window  |
-| `Esc`                                        | Cancel the switcher           |
-| `Alt + Tab` + arrows                       | Navigate through the selector  |
-| `AltGr + Tab` + arrows                      | Navigate through the selector  |
+| `Alt + Tab` + arrows                         | Navigate through the selector |
+| `AltGr + Tab` + arrows                       | Navigate through the selector |
+| `Middle mouse Button`                        | Extra navigate                |
 
 ## Compatibility
 
@@ -67,33 +67,11 @@ The project is still under active development, so behavior may vary depending on
 
 Running multiple applications that replace the native Windows task switcher at the same time may cause conflicts.
 
-## Development
-
-Overhaulded is primarily a C++ project focused on exploring:
-
-- Win32 APIs
-- Windows hooks
-- DWM
-- Direct2D
-- DirectWrite
-- GDI
-- Window management
-- High-DPI rendering
-- Desktop animation systems
-- Native Windows UI
-
-The project is continuously evolving as new ideas and technical improvements are explored.
-
 ## License
 
-This project is licensed under the **MIT License**.
-
-See the [LICENSE](https://github.com/IMiloDev/OverhauldedWin/blob/main/LICENSE) file for the complete license text.
+This project is licensed under the [MIT License](https://github.com/IMiloDev/OverhauldedWin/blob/main/LICENSE).
 
 ---
-Overhaulded is still a pre-release project.
-
-Some applications may behave differently than standard desktop windows, especially those using unusual window structures, custom rendering, or multiple processes.
 
 THANKS FOR EVERYONE.
 
