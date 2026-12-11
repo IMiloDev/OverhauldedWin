@@ -67,9 +67,20 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `AltGr + Tab` + arrows                       | Navigate through the selector |
 | `Middle mouse Button`                        | Extra navigate                |
 
+## What's New in 1.3.3
+
+- **Frosted Glass:** New live desktop backdrop with GPU-accelerated Gaussian blur.
+- **Customizable backgrounds:** Adjust blur intensity, tint, opacity and corner radius.
+- **Four background modes:** Frosted Glass, Transparent - DWM, Fullscreen and None.
+- **Improved window activation:** Better handling of minimized and elevated applications.
+- **Refined animations:** Smoother window expansion and better synchronization with DWM transitions.
+- **Multi-monitor improvements:** More accurate positioning and DPI-aware scaling.
+- **Animation settings:** Independent controls for card navigation and selector transitions.
+
+
 ## Compatibility
 
-Overhaulded is currently designed specifically for Windows 11.
+Overhaulded is currently designed specifically *for Windows 11.*
 
 The project is still under active development, so behavior may vary depending on:
 
