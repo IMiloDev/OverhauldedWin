@@ -132,7 +132,7 @@ THANKS FOR EVERYONE.
         - Selected:
             - Color: "#090A0B"
               $name: Selected card color
-              $description: Base color of the selected card in Dark mode.
+              $description: Base color of the selected card in Light mode.
           $name: Selected card appearance
         - ExpandSelectedWindow: true
           $name: Expand selected window
