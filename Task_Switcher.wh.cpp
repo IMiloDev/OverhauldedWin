@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -1751,32 +1751,14 @@ static ID2D1PathGeometry* g_closeButtonGeometry = nullptr;
 static ID2D1Layer* g_sceneLayer = nullptr;
 static ID2D1Layer* g_cardExitLayer = nullptr;
 static ID2D1Layer* g_closeLayer = nullptr;
-static ID2D1Layer* g_shadowLayer = nullptr;
-// Shadow masks are built once per card size and only moved afterwards.
-struct ShadowMask
-{
-    float width = 0.0f, height = 0.0f, radius = 0.0f;
-    ID2D1GeometryGroup* geometry = nullptr;
-};
-static ShadowMask g_shadowMasks[16];
-static int g_shadowMaskNext = 0;
-// Grid shadows are rendered once per card size and then copied.
+// One shadow sprite per corner radius and scale (see GetShadowBitmap).
 struct ShadowBitmap
 {
-    float width = 0.0f, height = 0.0f, radius = 0.0f;
+    float pad = 0.0f, radius = 0.0f;
     ID2D1Bitmap* bitmap = nullptr;
 };
-static ShadowBitmap g_shadowBitmaps[16];
+static ShadowBitmap g_shadowBitmaps[8];
 static int g_shadowBitmapNext = 0;
-// Carousel slots keep their own exact-size shadow bitmap, rebuilt only
-// when that slot's card size actually changes (once per slide), so the
-// blur profile matches Grid exactly instead of a stretched generic size.
-struct SlotShadowBitmap
-{
-    float width = 0.0f, height = 0.0f, radius = 0.0f;
-    ID2D1Bitmap* bitmap = nullptr;
-};
-static SlotShadowBitmap g_slotShadowBitmaps[5];
 static ID2D1RoundedRectangleGeometry* g_cardMaskGeometry = nullptr;
 static D2D1_ROUNDED_RECT g_cardMaskKey = {};
 static RECT g_closeButtonGeometryRect = {};
@@ -4568,21 +4550,10 @@ static void ReleaseCachedD2DObjects()
     if (g_sceneLayer) { g_sceneLayer->Release(); g_sceneLayer = nullptr; }
     if (g_cardExitLayer) { g_cardExitLayer->Release(); g_cardExitLayer = nullptr; }
     if (g_closeLayer) { g_closeLayer->Release(); g_closeLayer = nullptr; }
-    if (g_shadowLayer) { g_shadowLayer->Release(); g_shadowLayer = nullptr; }
-    for (ShadowMask& mask : g_shadowMasks)
-    {
-        if (mask.geometry) mask.geometry->Release();
-        mask = ShadowMask{};
-    }
     for (ShadowBitmap& entry : g_shadowBitmaps)
     {
         if (entry.bitmap) entry.bitmap->Release();
         entry = ShadowBitmap{};
-    }
-    for (SlotShadowBitmap& entry : g_slotShadowBitmaps)
-    {
-        if (entry.bitmap) entry.bitmap->Release();
-        entry = SlotShadowBitmap{};
     }
     if (g_cardMaskGeometry) { g_cardMaskGeometry->Release(); g_cardMaskGeometry = nullptr; }
     g_cardMaskKey = D2D1_ROUNDED_RECT();
@@ -5607,7 +5578,7 @@ static void PaintBottomShadowGDI(HDC hdc, const RECT& objectRect, int radius)
 
 // SOFT CARD SHADOWS
 
-static float ShadowSigmaPx() { return static_cast<float>(ScaleLayoutPx(9.0f)); }
+static float ShadowSigmaPx() { return static_cast<float>(ScaleLayoutPx(11.0f)); }
 static float ShadowOffsetPx() { return static_cast<float>(ScaleLayoutPx(7.0f)); }
 static float ShadowProfile(float distance, float sigma, float strength)
 {
@@ -5747,212 +5718,117 @@ static void PaintCardShadowGDI(HDC hdc, const RECT& cardRect, int radius,
 
 static ID2D1Layer* AcquireD2DLayer(ID2D1Layer*& slot);
 
-static ID2D1GeometryGroup* GetShadowMask(float width, float height, float radius,
-                                         float reach)
-{
-    for (const ShadowMask& mask : g_shadowMasks)
-    {
-        if (mask.geometry && mask.width == width && mask.height == height &&
-            mask.radius == radius)
-            return mask.geometry;
-    }
-
-    ID2D1RectangleGeometry* outer = nullptr;
-    ID2D1RoundedRectangleGeometry* card = nullptr;
-    ID2D1GeometryGroup* group = nullptr;
-    if (SUCCEEDED(g_d2dFactory->CreateRectangleGeometry(
-            D2D1::RectF(-reach, -reach, width + reach, height + reach), &outer)) &&
-        outer &&
-        SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
-            D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, width - 0.5f, height - 0.5f),
-                              radius, radius), &card)) && card)
-    {
-        ID2D1Geometry* parts[2] = { outer, card };
-        if (FAILED(g_d2dFactory->CreateGeometryGroup(
-                D2D1_FILL_MODE_ALTERNATE, parts, 2, &group)))
-            group = nullptr;
-    }
-    // The group keeps its own references.
-    if (card) card->Release();
-    if (outer) outer->Release();
-    if (!group)
-        return nullptr;
-
-    ShadowMask& slot = g_shadowMasks[g_shadowMaskNext];
-    g_shadowMaskNext = (g_shadowMaskNext + 1) % 16;
-    if (slot.geometry) slot.geometry->Release();
-    slot = ShadowMask{ width, height, radius, group };
-    return group;
-}
-
-static void DrawShadowLayers(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
-                             ID2D1Layer* layer, ID2D1GeometryGroup* maskGroup,
-                             const D2D1_RECT_F& card, float radius, float strength)
-{
-    const float sigma = ShadowSigmaPx();
-    const float offsetY = ShadowOffsetPx();
-    // Degraded paints (old hardware under load) use fewer, cheaper layers.
-    const int kLayers = PerfDegraded() ? 5 : 12;
-    const float spreadMin = -0.6f * sigma;
-    const float spreadMax = 2.6f * sigma;
-    const float step = (spreadMax - spreadMin) / static_cast<float>(kLayers - 1);
-
-    float alphas[12];
-    for (int k = 0; k < kLayers; ++k)
-    {
-        const float here = ShadowProfile(spreadMin + step * k, sigma, strength);
-        const float outer = (k + 1 < kLayers)
-            ? ShadowProfile(spreadMin + step * (k + 1), sigma, strength) : 0.0f;
-        alphas[k] = std::max(0.0f, 1.0f - (1.0f - here) / (1.0f - outer));
-    }
-
-    const bool masked = layer && maskGroup;
-    if (masked)
-    {
-        target->PushLayer(D2D1::LayerParameters(
-            D2D1::InfiniteRect(), maskGroup, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            D2D1::Matrix3x2F::Translation(card.left, card.top)), layer);
-    }
-
-    for (int k = kLayers - 1; k >= 0; --k)
-    {
-        if (alphas[k] < 0.002f)
-            continue;
-        const float spread = spreadMin + step * k;
-        const float rr = std::max(0.0f, radius + spread);
-        brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, alphas[k]));
-        const D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(
-            D2D1::RectF(card.left - spread, card.top + offsetY - spread,
-                        card.right + spread, card.bottom + offsetY + spread), rr, rr);
-        target->FillRoundedRectangle(&shape, brush);
-    }
-
-    if (masked)
-        target->PopLayer();
-}
-
+// Soft shadow sprite: a smooth Gaussian falloff computed per pixel around a
+// minimal rounded card. It is drawn as a nine-slice, so one bitmap serves every
+// card size and nothing is rebuilt while cards move or resize.
 static float ShadowReachPx()
 {
     return ceilf(2.6f * ShadowSigmaPx() + ShadowOffsetPx() + 2.0f);
 }
 
-static const float kShadowBitmapStrength = 0.55f;
-
-static ID2D1Bitmap* GetShadowBitmap(float width, float height, float radius)
+static int ShadowCornerPx(float radius)
 {
+    return static_cast<int>(ceilf(ShadowReachPx() + radius + ShadowOffsetPx())) + 2;
+}
+
+// Signed distance from a point to a rounded rectangle (negative inside).
+static float RoundedRectDistance(float x, float y, float left, float top,
+                                 float right, float bottom, float radius)
+{
+    const float qx = fabsf(x - (left + right) * 0.5f) - (right - left) * 0.5f + radius;
+    const float qy = fabsf(y - (top + bottom) * 0.5f) - (bottom - top) * 0.5f + radius;
+    const float ox = std::max(qx, 0.0f);
+    const float oy = std::max(qy, 0.0f);
+    return sqrtf(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - radius;
+}
+
+static ID2D1Bitmap* GetShadowBitmap(float radius)
+{
+    const float pad = ShadowReachPx();
     for (const ShadowBitmap& entry : g_shadowBitmaps)
     {
-        if (entry.bitmap && entry.width == width && entry.height == height &&
-            entry.radius == radius)
+        if (entry.bitmap && entry.pad == pad && entry.radius == radius)
             return entry.bitmap;
     }
 
-    const float pad = ShadowReachPx();
-    ID2D1BitmapRenderTarget* offscreen = nullptr;
-    if (FAILED(g_d2dRenderTarget->CreateCompatibleRenderTarget(
-            D2D1::SizeF(width + pad * 2.0f, height + pad * 2.0f), &offscreen)) ||
-        !offscreen)
-        return nullptr;
-
-    ID2D1SolidColorBrush* brush = nullptr;
-    ID2D1Layer* layer = nullptr;
-    ID2D1Bitmap* bitmap = nullptr;
-    ID2D1GeometryGroup* mask = GetShadowMask(width, height, radius, pad);
-    if (mask &&
-        SUCCEEDED(offscreen->CreateSolidColorBrush(
-            D2D1::ColorF(D2D1::ColorF::Black), &brush)) && brush &&
-        SUCCEEDED(offscreen->CreateLayer(nullptr, &layer)) && layer)
+    const int size = 2 * ShadowCornerPx(radius) + 2;
+    const float sigma = ShadowSigmaPx();
+    const float offsetY = ShadowOffsetPx();
+    const float edge = static_cast<float>(size) - pad;
+    std::vector<UINT32> pixels(static_cast<size_t>(size) * size, 0);
+    for (int y = 0; y < size; ++y)
     {
-        offscreen->BeginDraw();
-        offscreen->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-        DrawShadowLayers(offscreen, brush, layer, mask,
-                         D2D1::RectF(pad, pad, pad + width, pad + height),
-                         radius, kShadowBitmapStrength);
-        if (SUCCEEDED(offscreen->EndDraw()) && FAILED(offscreen->GetBitmap(&bitmap)))
-            bitmap = nullptr;
+        for (int x = 0; x < size; ++x)
+        {
+            const float px = x + 0.5f, py = y + 0.5f;
+            // Nothing under the card: it is translucent.
+            const float inCard = RoundedRectDistance(px, py, pad, pad, edge, edge, radius);
+            const float outside = Clamp01(inCard + 0.5f);
+            if (outside <= 0.0f)
+                continue;
+            const float d = RoundedRectDistance(px, py, pad, pad + offsetY,
+                                                edge, edge + offsetY, radius);
+            // Half-step noise hides the 8-bit bands in the long tail.
+            const float noise = ((x * 7 + y * 13) % 16) / 16.0f - 0.5f;
+            const float value = ShadowProfile(d, sigma, 1.0f) * outside * 255.0f + noise;
+            const int alpha = std::max(0, std::min(255, static_cast<int>(value + 0.5f)));
+            pixels[static_cast<size_t>(y) * size + x] = static_cast<UINT32>(alpha) << 24;
+        }
     }
-    if (layer) layer->Release();
-    if (brush) brush->Release();
-    offscreen->Release();
-    if (!bitmap)
+
+    ID2D1Bitmap* bitmap = nullptr;
+    if (FAILED(g_d2dRenderTarget->CreateBitmap(
+            D2D1::SizeU(size, size), pixels.data(), size * sizeof(UINT32),
+            D2D1::BitmapProperties(D2D1::PixelFormat(
+                DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)),
+            &bitmap)))
         return nullptr;
 
     ShadowBitmap& slot = g_shadowBitmaps[g_shadowBitmapNext];
-    g_shadowBitmapNext = (g_shadowBitmapNext + 1) % 16;
+    g_shadowBitmapNext = (g_shadowBitmapNext + 1) % 8;
     if (slot.bitmap) slot.bitmap->Release();
-    slot = ShadowBitmap{ width, height, radius, bitmap };
+    slot = ShadowBitmap{ pad, radius, bitmap };
     return bitmap;
 }
 
-static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strength,
-                               int slot = -1)
+static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strength)
 {
-    if (!g_d2dRenderTarget || !g_d2dBrush || !g_d2dFactory || strength <= 0.0f)
+    if (!g_d2dRenderTarget || strength <= 0.0f)
+        return;
+    ID2D1Bitmap* bitmap = GetShadowBitmap(radius);
+    if (!bitmap)
         return;
 
-    const D2D1_RECT_F card = D2D1::RectF(
-        static_cast<float>(cardRect.left), static_cast<float>(cardRect.top),
-        static_cast<float>(cardRect.right), static_cast<float>(cardRect.bottom));
-    const float width = card.right - card.left;
-    const float height = card.bottom - card.top;
     const float pad = ShadowReachPx();
+    const float corner = static_cast<float>(ShadowCornerPx(radius));
+    const float size = corner * 2.0f + 2.0f;
+    const float left = cardRect.left - pad, top = cardRect.top - pad;
+    const float right = cardRect.right + pad, bottom = cardRect.bottom + pad;
+    const float cx = std::min(corner, (right - left) * 0.5f);
+    const float cy = std::min(corner, (bottom - top) * 0.5f);
+    const float dx[4] = { left, left + cx, right - cx, right };
+    const float dy[4] = { top, top + cy, bottom - cy, bottom };
+    const float sx[4] = { 0.0f, cx, size - cx, size };
+    const float sy[4] = { 0.0f, cy, size - cy, size };
 
-    // Shadows are cached at the card's exact size in every layout, so the
-    // blur profile is identical in Grid and Carousel. Grid/compact share
-    // one bitmap per size; Carousel slots keep their own bitmap, rebuilt
-    // only when that slot's size changes, because a card's size changes
-    // every frame while sliding and a shared round-robin cache of exact
-    // sizes would thrash. Painting stays one DrawBitmap per card.
-    ID2D1Bitmap* cached = nullptr;
-    if (!IsGridLayout() && !IsCompactAutomaticMode() &&
-        slot >= 0 && slot < 5)
+    // Aliased edges keep the slices from showing seams where they meet.
+    const D2D1_ANTIALIAS_MODE previous = g_d2dRenderTarget->GetAntialiasMode();
+    g_d2dRenderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    for (int row = 0; row < 3; ++row)
     {
-        SlotShadowBitmap& entry = g_slotShadowBitmaps[slot];
-        if (!entry.bitmap || entry.width != width || entry.height != height ||
-            entry.radius != radius)
+        for (int column = 0; column < 3; ++column)
         {
-            if (entry.bitmap) entry.bitmap->Release();
-            entry = SlotShadowBitmap{};
-            entry.bitmap = GetShadowBitmap(width, height, radius);
-            if (entry.bitmap)
-            {
-                entry.width = width;
-                entry.height = height;
-                entry.radius = radius;
-                entry.bitmap->AddRef();
-            }
+            if (row == 1 && column == 1)
+                continue;
+            const D2D1_RECT_F dest = D2D1::RectF(dx[column], dy[row],
+                                                 dx[column + 1], dy[row + 1]);
+            const D2D1_RECT_F source = D2D1::RectF(sx[column], sy[row],
+                                                   sx[column + 1], sy[row + 1]);
+            g_d2dRenderTarget->DrawBitmap(bitmap, &dest, std::min(1.0f, strength),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
         }
-        cached = entry.bitmap;
     }
-    else
-    {
-        cached = GetShadowBitmap(width, height, radius);
-    }
-    if (cached)
-    {
-        const D2D1_RECT_F dest = D2D1::RectF(card.left - pad, card.top - pad,
-                                             card.right + pad, card.bottom + pad);
-        g_d2dRenderTarget->DrawBitmap(cached, &dest,
-            std::min(1.0f, strength / kShadowBitmapStrength),
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        return;
-    }
-
-    if (PerfDegraded())
-    {
-        // Cheapest acceptable shadow: one soft offset fill, no layers.
-        const float offY = ShadowOffsetPx();
-        g_d2dBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, strength * 0.45f));
-        const D2D1_ROUNDED_RECT simple = D2D1::RoundedRect(
-            D2D1::RectF(card.left, card.top + offY, card.right, card.bottom + offY),
-            radius, radius);
-        g_d2dRenderTarget->FillRoundedRectangle(&simple, g_d2dBrush);
-        return;
-    }
-
-    ID2D1GeometryGroup* mask = GetShadowMask(width, height, radius, pad);
-    ID2D1Layer* layer = mask ? AcquireD2DLayer(g_shadowLayer) : nullptr;
-    DrawShadowLayers(g_d2dRenderTarget, g_d2dBrush, layer, mask, card, radius, strength);
+    g_d2dRenderTarget->SetAntialiasMode(previous);
 }
 
 static void UnregisterThumbnailSlot(int slot)
@@ -7927,10 +7803,10 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
             const float shadowRadius = shadowSelected
                 ? static_cast<float>(g_cardStyle.selectedCornerRadius) * g_uiScale.value
                 : static_cast<float>(g_cardStyle.cornerRadius) * g_uiScale.value;
-            float shadowStrength = shadowSelected ? 0.55f : 0.42f;
+            float shadowStrength = shadowSelected ? 0.68f : 0.52f;
             if (g_cardExitActive && slot == g_cardExitSlot)
                 shadowStrength *= GetCardExitOpacity();
-            PaintCardShadowD2D(shadowCard, shadowRadius, shadowStrength, slot);
+            PaintCardShadowD2D(shadowCard, shadowRadius, shadowStrength);
         }
 
     for (int drawIndex = 0; drawIndex < GetCarouselSlotCount(); ++drawIndex)
