@@ -2,7 +2,7 @@
 // @id              overhaulded-alt-tab
 // @name            OverhauldedWin Alt+Tab
 // @description     Replaces the boring Windows Alt+Tab with a modern and elegant window switcher.
-// @version         1.3.3
+// @version         1.4.0
 // @author          IMiloDev
 // @github          https://github.com/IMiloDev
 // @homepage        https://github.com/IMiloDev/OverhauldedWin
@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -105,6 +105,33 @@ THANKS FOR EVERYONE.
 
 // ==WindhawkModSettings==
 /*
+- Layout:
+    - Style: "Carousel"
+      $name: Selector style
+      $description: Choose between the original Carousel and the adaptive Grid.
+      $options:
+      - "Carousel": Carousel (default)
+      - "Grid": Grid
+  $name: Layout
+- Grid:
+    - Columns: "Auto"
+      $name: Columns
+      $description: Number of columns in Grid mode. Auto adapts to the number of open windows.
+      $options:
+      - "Auto": Automatic (default)
+      - "2": 2 columns
+      - "3": 3 columns
+      - "4": 4 columns
+    - CardWidth: 340
+      $name: Card width
+      $description: Preferred width of each Grid card in logical pixels.
+    - CardHeight: 205
+      $name: Card height
+      $description: Preferred height of each Grid card in logical pixels.
+    - Gap: 18
+      $name: Card spacing
+      $description: Space between Grid cards in logical pixels.
+  $name: Grid
 - Appearance:
     - Theme: "System"
       $name: Theme
@@ -132,7 +159,7 @@ THANKS FOR EVERYONE.
         - Selected:
             - Color: "#090A0B"
               $name: Selected card color
-              $description: Base color of the selected card in Light mode.
+              $description: Base color of the selected card in Dark mode.
           $name: Selected card appearance
         - ExpandSelectedWindow: true
           $name: Expand selected window
@@ -198,10 +225,10 @@ THANKS FOR EVERYONE.
         - TintColor: "#141A22"
           $name: Tint color
           $description: Color blended over the live backdrop.
-        - TintOpacity: 18
+        - TintOpacity: 35
           $name: Tint opacity
           $description: Tint opacity (0-100).
-        - CornerRadius: 23
+        - CornerRadius: 28
           $name: Corner radius
           $description: Independent outer surface corner radius (0-64).
       $name: Frosted Glass settings
@@ -465,6 +492,17 @@ static const int kSelectorWidth = 1220;
 static const int kSelectorHeight = 430;
 static const int kMaxCarouselSlots = 32;
 static const int kCarouselMaxCards = 7;
+static const int kMaxGridCards = kMaxCarouselSlots;
+enum class SelectorLayoutStyle { Carousel, Grid };
+static SelectorLayoutStyle g_selectorLayoutStyle = SelectorLayoutStyle::Carousel;
+static int g_gridColumns = 0;
+static int g_gridCardWidth = 340;
+static int g_gridCardHeight = 205;
+static int g_gridGap = 18;
+static bool IsGridLayout()
+{
+    return g_selectorLayoutStyle == SelectorLayoutStyle::Grid;
+}
 enum class MonitorFilterMode { All, Cursor, Foreground };
 static MonitorFilterMode g_monitorFilterMode = MonitorFilterMode::All;
 static int g_uiScalePercent = 100;
@@ -518,8 +556,8 @@ static void GetFullscreenBlurDimensions(int width, int height, int& blurWidth, i
 static BaseBackgroundMode g_baseBackgroundMode = BaseBackgroundMode::Frosted;
 static float g_frostedBlurAmount = 22.0f;
 static COLORREF g_frostedTintColor = RGB(20, 26, 34);
-static float g_frostedTintOpacity = 0.18f;
-static int g_frostedCornerRadius = 23;
+static float g_frostedTintOpacity = 0.35f;
+static int g_frostedCornerRadius = 28;
 
 static bool IsFrostedBackgroundActive()
 {
@@ -598,6 +636,22 @@ static void LoadTaskSwitcherSettings()
         auto setting = WindhawkUtils::StringSetting::make(key);
         return std::wstring(setting.get());
     };
+    auto readNumber = [](PCWSTR key, int low, int high) {
+        const int value = Wh_GetIntSetting(key);
+        return std::max(low, std::min(high, value));
+    };
+
+    std::wstring layoutStyle = read(L"Layout.Style");
+    g_selectorLayoutStyle = layoutStyle == L"Grid"
+        ? SelectorLayoutStyle::Grid : SelectorLayoutStyle::Carousel;
+
+    std::wstring gridColumns = read(L"Grid.Columns");
+    g_gridColumns = gridColumns == L"2" ? 2
+        : gridColumns == L"3" ? 3
+        : gridColumns == L"4" ? 4 : 0;
+    g_gridCardWidth = readNumber(L"Grid.CardWidth", 180, 560);
+    g_gridCardHeight = readNumber(L"Grid.CardHeight", 110, 360);
+    g_gridGap = readNumber(L"Grid.Gap", 4, 64);
 
     std::wstring appearanceTheme = read(L"Appearance.Theme");
     g_appearanceTheme = appearanceTheme == L"Dark" ? AppearanceTheme::Dark
@@ -611,11 +665,6 @@ static void LoadTaskSwitcherSettings()
     g_monitorFilterMode = monitorFilter == L"Cursor" ? MonitorFilterMode::Cursor
         : monitorFilter == L"Foreground" ? MonitorFilterMode::Foreground
         : MonitorFilterMode::All;
-
-    auto readNumber = [](PCWSTR key, int low, int high) {
-        const int value = Wh_GetIntSetting(key);
-        return std::max(low, std::min(high, value));
-    };
 
     std::wstring scale = read(L"Appearance.Scale");
     g_uiScalePercent = 100;
@@ -827,6 +876,17 @@ static float DpiPx(float value)
     return value * g_uiScale.dpiScale;
 }
 
+struct GridMetrics
+{
+    int columns;
+    int rows;
+    float cardWidth;
+    float cardHeight;
+    float panelWidth;
+    float panelHeight;
+};
+static GridMetrics ComputeGridMetrics();
+
 static void UpdateUIScaleForWorkArea(const RECT& work, float dpiScale)
 {
     dpiScale = std::max(0.5f, std::min(8.0f, dpiScale));
@@ -841,7 +901,14 @@ static void UpdateUIScaleForWorkArea(const RECT& work, float dpiScale)
     const float userScale = static_cast<float>(g_uiScalePercent) / 100.0f;
     g_uiScale.value = fit * dpiScale * userScale;
     g_runtimeSelectorWidth = ScaleLayoutPx(static_cast<float>(kSelectorWidth));
-    g_runtimeSelectorHeight = ScaleLayoutPx(static_cast<float>(kSelectorHeight));
+    g_runtimeSelectorHeight = ScaleLayoutPx(
+        static_cast<float>(kSelectorHeight));
+    if (IsGridLayout())
+    {
+        const GridMetrics metrics = ComputeGridMetrics();
+        g_runtimeSelectorWidth = ScaleLayoutPx(metrics.panelWidth);
+        g_runtimeSelectorHeight = ScaleLayoutPx(metrics.panelHeight);
+    }
 }
 
 static void GetSceneScale(float& scaleX, float& scaleY)
@@ -1627,13 +1694,55 @@ static std::vector<std::pair<DWORD, size_t>> g_groupWindowCursors;
 static int g_selected = 0;
 static SelectorState g_state = SelectorState::Idle;
 
+
+static const float kGridMargin = 24.0f;
+static const float kGridCounterSpace = 22.0f;
+
+// Single source of truth for the Grid: the cards and the window size use it.
+static GridMetrics ComputeGridMetrics()
+{
+    GridMetrics m = {};
+    const int count = std::max(1,
+        std::min(static_cast<int>(g_groups.size()), kMaxGridCards));
+    int columns = g_gridColumns;
+    if (columns <= 0)
+        columns = count <= 4 ? 2 : count <= 9 ? 3 : 4;
+    m.columns = std::max(1, std::min(columns, count));
+    m.rows = (count + m.columns - 1) / m.columns;
+
+    const float scale = std::max(0.01f, g_uiScale.value);
+    const float gap = static_cast<float>(g_gridGap);
+    const float maxWidth = g_uiScale.screenWidth / scale - 40.0f;
+    const float maxHeight = g_uiScale.screenHeight / scale - 40.0f;
+    // Narrow the card to its 16:9 preview so no empty bands are left at the sides.
+    // 10 = side padding, 8 = gap between header and preview.
+    const float header = std::min(34.0f, g_gridCardHeight * 0.23f);
+    const float previewHeight = g_gridCardHeight - header - 8.0f - 10.0f * 2.0f;
+    const float baseWidth = std::min(static_cast<float>(g_gridCardWidth),
+        previewHeight * 16.0f / 9.0f + 10.0f * 2.0f);
+    const float cellWidth =
+        (maxWidth - kGridMargin * 2.0f - gap * (m.columns - 1)) / m.columns;
+    const float cellHeight =
+        (maxHeight - kGridMargin * 2.0f - kGridCounterSpace - gap * (m.rows - 1)) / m.rows;
+    // Shrink both sides together so the cards keep their proportions.
+    const float fit = std::max(0.1f, std::min(1.0f, std::min(
+        cellWidth / baseWidth, cellHeight / g_gridCardHeight)));
+    m.cardWidth = baseWidth * fit;
+    m.cardHeight = g_gridCardHeight * fit;
+    m.panelWidth = m.columns * m.cardWidth + (m.columns - 1) * gap + kGridMargin * 2.0f;
+    m.panelHeight = m.rows * m.cardHeight + (m.rows - 1) * gap + kGridMargin * 2.0f + kGridCounterSpace;
+    return m;
+}
+
 static bool IsCompactAutomaticMode()
 {
-    return g_groups.size() >= 2 && g_groups.size() <= 3;
+    return IsGridLayout() || (g_groups.size() >= 2 && g_groups.size() <= 3);
 }
 
 static int GetCarouselCenterSlot()
 {
+    if (IsGridLayout())
+        return std::max(0, std::min(GetCarouselSlotCount() - 1, g_selected));
     return IsCompactAutomaticMode()
         ? (GetCarouselSlotCount() - 1) / 2
         : GetCarouselSlotCount() / 2;
@@ -1641,6 +1750,8 @@ static int GetCarouselCenterSlot()
 static int GetCarouselSlotCount()
 {
     const int count = static_cast<int>(g_groups.size());
+    if (IsGridLayout())
+        return std::min(count, kMaxGridCards);
     if (count >= kCarouselMaxCards)
         return kCarouselMaxCards;
     return count >= 4 ? 5 : count;
@@ -1924,6 +2035,32 @@ static inline float LerpFloat(float a, float b, float t)
 
 static CardSlotGeometry GetInterpolatedSlotGeometry(float virtualSlot)
 {
+    if (IsGridLayout())
+    {
+        const int count = std::max(1, GetCarouselSlotCount());
+        const int slot = std::max(0, std::min(count - 1,
+            static_cast<int>(roundf(virtualSlot))));
+        const float scale = std::max(0.01f, g_uiScale.value);
+        const GridMetrics metrics = ComputeGridMetrics();
+        const int columns = metrics.columns;
+        const float gap = static_cast<float>(g_gridGap);
+        const float cardWidth = metrics.cardWidth;
+        const float cardHeight = metrics.cardHeight;
+        const float startX = kGridMargin;
+        const float startY = kGridMargin;
+        const int column = slot % columns;
+        const int row = slot / columns;
+        CardSlotGeometry grid = {};
+        grid.left = (startX + column * (cardWidth + gap)) * scale;
+        grid.top = (startY + row * (cardHeight + gap)) * scale;
+        grid.right = grid.left + cardWidth * scale;
+        grid.bottom = grid.top + cardHeight * scale;
+        grid.cornerRadius = 14.0f * scale;
+        grid.headerHeight = std::min(34.0f, cardHeight * 0.23f) * scale;
+        grid.padding = 10.0f * scale;
+        return grid;
+    }
+
     if (IsCompactAutomaticMode())
     {
         const int slot = std::max(0, std::min(
@@ -2070,8 +2207,6 @@ static void PaintSelectorScene(HWND hwnd, HDC hdc);
 static void UpdateSelectorSurfaceTransform();
 static void ApplySelectorRoundedRegion(HWND hwnd);
 
-static void PaintBottomShadowD2D(const RECT& objectRect, float radius,
-                                 float strength);
 static MediaAccent ExtractMediaAccentFromImage(HICON icon);
 static D2D1_COLOR_F AddMediaAccent(const D2D1_COLOR_F& base,
                                    const MediaAccent& accent, float influence);
@@ -3140,6 +3275,18 @@ static void UpdateSelectorLayoutForMonitor()
         SetWindowPos(g_selector, HWND_TOPMOST, x, y,
                      g_runtimeSelectorWidth, g_runtimeSelectorHeight,
                      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
+    }
+    else if (IsGridLayout() && IsFullscreenBackdropActive())
+    {
+        const RECT& work = monitorInfo.rcWork;
+        g_selectorSceneOffset.x = work.left - g_blurredMonitorRect.left +
+            ((work.right - work.left) - g_runtimeSelectorWidth) / 2;
+        g_selectorSceneOffset.y = work.top - g_blurredMonitorRect.top +
+            ((work.bottom - work.top) - g_runtimeSelectorHeight) / 2;
+        g_blurredInitialRect = RECT{
+            g_selectorSceneOffset.x, g_selectorSceneOffset.y,
+            g_selectorSceneOffset.x + g_runtimeSelectorWidth,
+            g_selectorSceneOffset.y + g_runtimeSelectorHeight };
     }
 }
 
@@ -4450,6 +4597,8 @@ static RECT ScaleRectAroundPoint(const RECT& rect, float scale,
 
 static float GetSlotVisualScale(int slot)
 {
+    if (IsGridLayout())
+        return 1.0f;
     if (!IsCompactAutomaticMode())
         return slot == GetCarouselCenterSlot()
             ? g_cardSnapScale * kCarouselSelectedScale : 1.0f;
@@ -4464,7 +4613,7 @@ static float GetSlotVisualScale(int slot)
 static RECT GetSlotCardRect(int slot)
 {
     CardSlotGeometry g = GetInterpolatedSlotGeometry(static_cast<float>(slot) +
-        (IsCompactAutomaticMode() ? 0.0f : g_animOffset));
+        ((IsGridLayout() || IsCompactAutomaticMode()) ? 0.0f : g_animOffset));
     RECT rc = {};
     rc.left = static_cast<int>(roundf(g.left));
     rc.top = static_cast<int>(roundf(g.top));
@@ -4485,7 +4634,7 @@ static RECT GetSlotCardRect(int slot)
 static RECT GetSlotHeaderRect(int slot)
 {
     CardSlotGeometry g = GetInterpolatedSlotGeometry(static_cast<float>(slot) +
-        (IsCompactAutomaticMode() ? 0.0f : g_animOffset));
+        ((IsGridLayout() || IsCompactAutomaticMode()) ? 0.0f : g_animOffset));
     int pad = static_cast<int>(roundf(g.padding));
     RECT header = {};
     header.left = static_cast<int>(roundf(g.left)) + pad;
@@ -4536,8 +4685,8 @@ struct SlotHeaderLayout
 static SlotHeaderLayout ComputeSlotHeaderLayout(int slot, bool selected, float distFromCenter)
 {
     const RECT rc = GetSlotHeaderRect(slot);
-    const int iconBase = ScaleLayoutPx(static_cast<float>(selected ? 20 : (distFromCenter < 1.5f ? 18 : 16)));
-    const int paddingBase = ScaleLayoutPx(static_cast<float>(selected ? 10 : (distFromCenter < 1.5f ? 8 : 6)));
+    const int iconBase = ScaleLayoutPx(static_cast<float>(IsGridLayout() ? 20 : (selected ? 20 : (distFromCenter < 1.5f ? 18 : 16))));
+    const int paddingBase = ScaleLayoutPx(static_cast<float>(IsGridLayout() ? 10 : (selected ? 10 : (distFromCenter < 1.5f ? 8 : 6))));
     const int gapBase = ScaleLayoutPx(8.0f);
 
     SlotHeaderLayout layout = {};
@@ -4581,11 +4730,11 @@ static SlotHeaderLayout ComputeSlotHeaderLayout(int slot, bool selected, float d
 static RECT GetSlotPreviewRect(int slot)
 {
     CardSlotGeometry g = GetInterpolatedSlotGeometry(static_cast<float>(slot) +
-        (IsCompactAutomaticMode() ? 0.0f : g_animOffset));
+        ((IsGridLayout() || IsCompactAutomaticMode()) ? 0.0f : g_animOffset));
     int pad = static_cast<int>(roundf(g.padding));
     int hHeight = static_cast<int>(roundf(g.headerHeight));
     float dist = GetSlotSelectionDistance(slot);
-    int gap = ScaleLayoutPx(static_cast<float>((dist < 0.5f) ? 8 : (dist < 1.5f ? 6 : 4)));
+    int gap = ScaleLayoutPx(static_cast<float>((IsGridLayout() || dist < 0.5f) ? 8 : (dist < 1.5f ? 6 : 4)));
 
     RECT preview = {};
     preview.left = static_cast<int>(roundf(g.left)) + pad;
@@ -4622,7 +4771,9 @@ static RECT GetCounterRect()
     int width = ScaleLayoutPx(static_cast<float>(kCounterWidth));
     int height = ScaleLayoutPx(static_cast<float>(kCounterHeight));
     rc.left = (g_runtimeSelectorWidth - width) / 2;
-    rc.top = ScaleLayoutPx(static_cast<float>(kCounterTop));
+    rc.top = IsGridLayout()
+        ? g_runtimeSelectorHeight - height - ScaleLayoutPx(8.0f)
+        : ScaleLayoutPx(static_cast<float>(kCounterTop));
     rc.right = rc.left + width;
     rc.bottom = rc.top + height;
     return rc;
@@ -4717,7 +4868,7 @@ static int ResolveGroupIndex(int slot)
     if (count <= 0)
         return -1;
 
-    if (IsCompactAutomaticMode())
+    if (IsGridLayout() || IsCompactAutomaticMode())
         return slot >= 0 && slot < count ? slot : -1;
 
     if (IsSingleCardMode())
@@ -5055,35 +5206,6 @@ static void DrawCardGlowAndBorderGDI(HDC hdc, const RECT& rect, int radius,
         DeleteObject(borderPen);
 }
 
-static void PaintBottomShadowD2D(const RECT& objectRect, float radius,
-                                 float strength)
-{
-    if (!g_d2dRenderTarget || !g_d2dBrush)
-        return;
-    const int layers = 3;
-    for (int i = 0; i < layers; ++i)
-    {
-        int spread = ScaleLayoutPx(static_cast<float>(1 + i * 2));
-        int offset = ScaleLayoutPx(static_cast<float>(1 + i * 2));
-        int depth = ScaleLayoutPx(static_cast<float>(4 + i * 3));
-        RECT shadow = {
-            objectRect.left - spread,
-            objectRect.bottom - ScaleLayoutPx(1.0f) + offset,
-            objectRect.right + spread,
-            objectRect.bottom + offset + depth
-        };
-        float alpha = strength * (i == 0 ? 0.42f : (i == 1 ? 0.22f : 0.09f));
-        g_d2dBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, alpha));
-        D2D1_ROUNDED_RECT shadowRect = D2D1::RoundedRect(
-            D2D1::RectF(static_cast<float>(shadow.left),
-                        static_cast<float>(shadow.top),
-                        static_cast<float>(shadow.right),
-                        static_cast<float>(shadow.bottom)),
-            radius + static_cast<float>(spread), radius + static_cast<float>(spread));
-        g_d2dRenderTarget->FillRoundedRectangle(&shadowRect, g_d2dBrush);
-    }
-}
-
 static void PaintBottomShadowGDI(HDC hdc, const RECT& objectRect, int radius)
 {
     if (!hdc)
@@ -5264,22 +5386,6 @@ static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strengt
 {
     if (!g_d2dRenderTarget || !g_d2dBrush || !g_d2dFactory || strength <= 0.0f)
         return;
-
-    // Avoid per-frame geometry/layer allocation and the multi-pass soft-shadow
-    // rasterization while the scene is moving. Restore the full shadow at rest.
-    const bool animationInProgress =
-        g_animActive || g_staticSelectionAnimating ||
-        g_layoutTransitionActive || g_cardExitActive ||
-        g_selectorAnimation == SelectorAnimationState::Opening ||
-        g_selectorAnimation == SelectorAnimationState::SelectionChange ||
-        g_selectorAnimation == SelectorAnimationState::CardExit ||
-        g_selectorAnimation == SelectorAnimationState::SelectionExpansion ||
-        g_selectorAnimation == SelectorAnimationState::Closing;
-    if (animationInProgress)
-    {
-        PaintBottomShadowD2D(cardRect, radius, strength);
-        return;
-    }
 
     const float sigma = ShadowSigmaPx();
     const float offsetY = ShadowOffsetPx();
@@ -6495,7 +6601,7 @@ static void PaintSlotHeaderD2D(int slot, int groupIndex, bool selected, float di
             group.iconBitmap, &iconDest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
-    IDWriteTextFormat* format = GetHeaderTextFormatD2D(selected, layout.fontPx);
+    IDWriteTextFormat* format = GetHeaderTextFormatD2D(selected && !IsGridLayout(), layout.fontPx);
     if (format)
     {
         D2D1_RECT_F textRectD2D = D2D1::RectF(
@@ -6860,6 +6966,12 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
                 r, g, b, surfaceOpacity));
             g_d2dRenderTarget->FillRoundedRectangle(
                 &backgroundSurface, g_d2dBrush);
+            if (IsGridLayout())
+            {
+                g_d2dBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f));
+                g_d2dRenderTarget->DrawRoundedRectangle(
+                    &backgroundSurface, g_d2dBrush, DpiPx(1.5f));
+            }
         }
 
     for (int slot = 0; slot < GetCarouselSlotCount(); ++slot)
@@ -6984,6 +7096,17 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
 
             PaintSlotHeaderD2D(slot, index, selected, distFromCenter);
 
+            if (IsGridLayout() && selected)
+            {
+                const float margin = static_cast<float>(ScaleLayoutPx(5.0f));
+                const D2D1_ROUNDED_RECT frame = D2D1::RoundedRect(
+                    D2D1::RectF(cardRect.left - margin, cardRect.top - margin,
+                                cardRect.right + margin, cardRect.bottom + margin),
+                    radius + margin, radius + margin);
+                g_d2dBrush->SetColor(D2D1::ColorF(0.38f, 0.66f, 0.90f, 0.95f));
+                g_d2dRenderTarget->DrawRoundedRectangle(&frame, g_d2dBrush, DpiPx(2.0f));
+            }
+
             if (g_hoveredSlot == slot)
             {
                 const float hoverOffset = DpiPx(3.0f);
@@ -6997,7 +7120,8 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
                 g_d2dBrush->SetColor(D2D1::ColorF(
                     GetRValue(hoverColor) / 255.0f, GetGValue(hoverColor) / 255.0f,
                     GetBValue(hoverColor) / 255.0f, 0.42f));
-                g_d2dRenderTarget->DrawRoundedRectangle(&hoverRect, g_d2dBrush, DpiPx(1.25f));
+                if (!(IsGridLayout() && selected))
+                    g_d2dRenderTarget->DrawRoundedRectangle(&hoverRect, g_d2dBrush, DpiPx(1.25f));
 
                 if (g_hoveredCloseButton)
                 {
@@ -7256,10 +7380,30 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
             }
             return 0;
         case VK_LEFT:
-            SelectPrevious();
+            if (IsGridLayout()) StartSlide(-1);
+            else SelectPrevious();
             return 0;
         case VK_RIGHT:
-            SelectNext();
+            if (IsGridLayout()) StartSlide(1);
+            else SelectNext();
+            return 0;
+        case VK_UP:
+            if (IsGridLayout())
+            {
+                const int count = GetCarouselSlotCount();
+                int columns = g_gridColumns;
+                if (columns <= 0) columns = count <= 4 ? 2 : count <= 9 ? 3 : 4;
+                StartSlide(-std::max(1, columns));
+            }
+            return 0;
+        case VK_DOWN:
+            if (IsGridLayout())
+            {
+                const int count = GetCarouselSlotCount();
+                int columns = g_gridColumns;
+                if (columns <= 0) columns = count <= 4 ? 2 : count <= 9 ? 3 : 4;
+                StartSlide(std::max(1, columns));
+            }
             return 0;
         case VK_RETURN:
             ConfirmSelection();
@@ -8644,6 +8788,8 @@ static void UiHandleMouseButton(UINT message, POINT screenPt)
 static void UiHandleSettingsChanged()
 {
     LoadTaskSwitcherSettings();
+    g_selected = g_groups.empty() ? 0 : std::max(0, std::min(
+        static_cast<int>(g_groups.size()) - 1, g_selected));
     UpdateSelectorLayoutForMonitor();
 
     for (auto& group : g_groups)
