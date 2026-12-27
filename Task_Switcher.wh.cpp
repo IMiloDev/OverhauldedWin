@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -1765,6 +1765,15 @@ struct ShadowBitmap
 };
 static ShadowBitmap g_shadowBitmaps[16];
 static int g_shadowBitmapNext = 0;
+// Carousel slots keep their own exact-size shadow bitmap, rebuilt only
+// when that slot's card size actually changes (once per slide), so the
+// blur profile matches Grid exactly instead of a stretched generic size.
+struct SlotShadowBitmap
+{
+    float width = 0.0f, height = 0.0f, radius = 0.0f;
+    ID2D1Bitmap* bitmap = nullptr;
+};
+static SlotShadowBitmap g_slotShadowBitmaps[5];
 static ID2D1RoundedRectangleGeometry* g_cardMaskGeometry = nullptr;
 static D2D1_ROUNDED_RECT g_cardMaskKey = {};
 static RECT g_closeButtonGeometryRect = {};
@@ -4567,6 +4576,11 @@ static void ReleaseCachedD2DObjects()
         if (entry.bitmap) entry.bitmap->Release();
         entry = ShadowBitmap{};
     }
+    for (SlotShadowBitmap& entry : g_slotShadowBitmaps)
+    {
+        if (entry.bitmap) entry.bitmap->Release();
+        entry = SlotShadowBitmap{};
+    }
     if (g_cardMaskGeometry) { g_cardMaskGeometry->Release(); g_cardMaskGeometry = nullptr; }
     g_cardMaskKey = D2D1_ROUNDED_RECT();
 }
@@ -5867,7 +5881,8 @@ static ID2D1Bitmap* GetShadowBitmap(float width, float height, float radius)
     return bitmap;
 }
 
-static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strength)
+static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strength,
+                               int slot = -1)
 {
     if (!g_d2dRenderTarget || !g_d2dBrush || !g_d2dFactory || strength <= 0.0f)
         return;
@@ -5879,31 +5894,36 @@ static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strengt
     const float height = card.bottom - card.top;
     const float pad = ShadowReachPx();
 
-    // Grid/compact shadows are cached at their exact size. Carousel cards
-    // resize every frame while sliding, so an exact-size cache never hits
-    // and the fallback rebuilt mask geometry plus 12 layered fills for
-    // every card on every frame (the main reason Carousel felt laggy
-    // next to Grid). Bucket Carousel sizes to the nearest canonical card
-    // size and stretch that soft shadow bitmap to the real card: a small
-    // stretch on a blurred shadow is imperceptible, and painting becomes
-    // one DrawBitmap per card, like in Grid.
+    // Shadows are cached at the card's exact size in every layout, so the
+    // blur profile is identical in Grid and Carousel. Grid/compact share
+    // one bitmap per size; Carousel slots keep their own bitmap, rebuilt
+    // only when that slot's size changes, because a card's size changes
+    // every frame while sliding and a shared round-robin cache of exact
+    // sizes would thrash. Painting stays one DrawBitmap per card.
     ID2D1Bitmap* cached = nullptr;
-    if (IsGridLayout() || IsCompactAutomaticMode())
+    if (!IsGridLayout() && !IsCompactAutomaticMode() &&
+        slot >= 0 && slot < 5)
     {
-        cached = GetShadowBitmap(width, height, radius);
+        SlotShadowBitmap& entry = g_slotShadowBitmaps[slot];
+        if (!entry.bitmap || entry.width != width || entry.height != height ||
+            entry.radius != radius)
+        {
+            if (entry.bitmap) entry.bitmap->Release();
+            entry = SlotShadowBitmap{};
+            entry.bitmap = GetShadowBitmap(width, height, radius);
+            if (entry.bitmap)
+            {
+                entry.width = width;
+                entry.height = height;
+                entry.radius = radius;
+                entry.bitmap->AddRef();
+            }
+        }
+        cached = entry.bitmap;
     }
     else
     {
-        const float uiScale = std::max(0.01f, g_uiScale.value);
-        const float widthU = width / uiScale;
-        const float heightU = height / uiScale;
-        const float bucketW = widthU <= 175.0f ? 110.0f
-            : (widthU <= 340.0f ? 240.0f : 440.0f);
-        const float bucketH = heightU <= 155.0f ? 120.0f
-            : (heightU <= 245.0f ? 190.0f : 300.0f);
-        const float bucketR = floorf(radius / uiScale + 0.5f);
-        cached = GetShadowBitmap(bucketW * uiScale, bucketH * uiScale,
-                                 std::max(0.0f, bucketR) * uiScale);
+        cached = GetShadowBitmap(width, height, radius);
     }
     if (cached)
     {
@@ -6924,9 +6944,13 @@ static int EffectiveFps()
     return std::max(1, g_effectiveFps);
 }
 
+static bool SceneIsAnimating();
+
 static bool PerfDegraded()
 {
-    return g_perfDegraded && QpcNowMs() < g_perfDegradedUntilMs;
+    // Only while something moves, so a resting frame is always full quality.
+    return g_perfDegraded && QpcNowMs() < g_perfDegradedUntilMs &&
+           SceneIsAnimating();
 }
 
 // Feed one measured paint duration into the load estimate. Three consecutive
@@ -7903,7 +7927,7 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
             float shadowStrength = shadowSelected ? 0.55f : 0.42f;
             if (g_cardExitActive && slot == g_cardExitSlot)
                 shadowStrength *= GetCardExitOpacity();
-            PaintCardShadowD2D(shadowCard, shadowRadius, shadowStrength);
+            PaintCardShadowD2D(shadowCard, shadowRadius, shadowStrength, slot);
         }
 
     for (int drawIndex = 0; drawIndex < GetCarouselSlotCount(); ++drawIndex)
@@ -7944,9 +7968,10 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
                 D2D1::RectF(static_cast<float>(cardRect.left) + 0.5f, static_cast<float>(cardRect.top) + 0.5f,
                             static_cast<float>(cardRect.right) - 0.5f, static_cast<float>(cardRect.bottom) - 0.5f),
                 radius, radius);
-            // Degraded paints fill solid instead of shading a gradient.
-            ID2D1LinearGradientBrush* surfaceBrush = PerfDegraded()
-                ? nullptr : EnsureSurfaceGradientBrush(index, selected);
+            // The app colour is never shed: the brush is cached and cheap, and
+            // a plain fill would stay on screen until the next repaint.
+            ID2D1LinearGradientBrush* surfaceBrush =
+                EnsureSurfaceGradientBrush(index, selected);
             if (surfaceBrush)
             {
                 float cardHeight = static_cast<float>(cardRect.bottom - cardRect.top);
