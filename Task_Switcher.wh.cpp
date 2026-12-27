@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -620,6 +620,7 @@ static int g_animationFps = kDefaultAnimationFps;
 // judder; it recovers upward once frames fit the budget again.
 static int g_effectiveFps = kDefaultAnimationFps;
 static double g_paintCostEmaMs = 2.0; // typical paint cost, learned per frame
+static double g_frameWorkEmaMs = 3.0; // typical total RunFrame cost (motion+thumbs+paint)
 static int g_overBudgetStreak = 0;
 static int g_underBudgetStreak = 0;
 
@@ -789,9 +790,17 @@ static double QpcNowMs()
 
 static double g_frameTimeMs = 0.0;
 static bool g_inFrame = false;
+// Animation time is always real QPC time. The vblank sample computed by the
+// pump is used only to schedule the next wake; freezing animation progress
+// at that theoretical vblank made every motion jump whenever the UI thread
+// woke late (busy CPU/GPU), which reads as judder even at a high fps count.
+// g_inFrame/g_frameTimeMs are kept for the call sites that snapshot a frame
+// timestamp, but they no longer feed ElapsedFraction.
 static double FrameClockNow()
 {
-    return g_inFrame ? g_frameTimeMs : QpcNowMs();
+    (void)g_inFrame;
+    (void)g_frameTimeMs;
+    return QpcNowMs();
 }
 
 static float Clamp01(float v)
@@ -1510,6 +1519,18 @@ static volatile DWORD g_uiThreadId = 0;
 static volatile LONG g_inputInitOk = 0;
 static volatile LONG g_uiInitOk = 0;
 static volatile LONG g_shutdownRequested = 0;
+// MMCSS scheduling boost for the UI thread while the selector is open, so
+// the frame pump is not preempted mid-paint by a busy system (e.g. HD video
+// decode on older hardware). Registered on the UI thread itself, released
+// when the session closes; the previous priority is always restored.
+static HANDLE g_mmcssHandle = nullptr;
+static int g_mmcssPrevPriority = 0;
+static bool g_mmcssActive = false;
+typedef HANDLE(WINAPI* AvSetMmThreadCharacteristicsFn)(LPCWSTR, LPDWORD);
+typedef BOOL(WINAPI* AvRevertMmThreadCharacteristicsFn)(HANDLE);
+static AvSetMmThreadCharacteristicsFn g_pAvSetMmThreadCharacteristics = nullptr;
+static AvRevertMmThreadCharacteristicsFn g_pAvRevertMmThreadCharacteristics = nullptr;
+static bool g_mmcssResolved = false;
 
 static HHOOK g_mouseHook = nullptr;
 static HWND volatile g_inputControlWnd = nullptr;
@@ -1619,6 +1640,14 @@ struct ThumbnailSlot
 };
 
 static ThumbnailSlot g_thumbnailSlots[kMaxCarouselSlots] = {};
+// Frame-budgeted thumbnail work: registering a DWM thumbnail or querying its
+// source size is an IPC to DWM and must not happen for every slot inside a
+// 120 fps frame. Registrations are spread over frames (a few per frame) and
+// property updates already no-op when unchanged, so steady-state frames do
+// no thumbnail IPC at all. All of this stays on the UI/window thread, which
+// owns the selector HWND the thumbnails are registered against.
+static int g_thumbnailRegisterBudget = 0;
+static int g_thumbnailSlotCursor = 0;
 static HMODULE g_dwmApi = nullptr;
 static DwmRegisterThumbnailFn g_dwmRegisterThumbnail = nullptr;
 static DwmUnregisterThumbnailFn g_dwmUnregisterThumbnail = nullptr;
@@ -1872,6 +1901,8 @@ static bool IsSingleCardMode()
 
 
 static bool LoadDwmFunctions();
+static void BeginUiThreadBoost();
+static void EndUiThreadBoost();
 static HICON GetApplicationIcon(HWND hwnd, const std::wstring& processPath, bool* outOwnIcon);
 static void ReleaseGroupResources();
 static void CancelSelection();
@@ -5968,22 +5999,47 @@ static void UpdateThumbnailSlots()
     if (count <= 0)
     {
         UnregisterAllThumbnails();
+        g_thumbnailSlotCursor = 0;
         return;
     }
 
-    for (int drawIndex = 0; drawIndex < GetCarouselSlotCount(); ++drawIndex)
+    const int slotCount = GetCarouselSlotCount();
+    // Registration (DWM IPC) is budgeted per call, selected first, then
+    // round-robin from a rotating cursor. Budget is generous enough to
+    // repopulate a full carousel in ~2 frames; the important invariant is
+    // below: a slot whose source window changed is unregistered IMMEDIATELY,
+    // even if its re-registration is deferred. Leaving the old thumbnail
+    // alive made DWM keep drawing the previous window at the old slot rect
+    // (stale, overlapping previews in Carousel).
+    // Property updates for already-registered slots run every frame but
+    // no-op without IPC when destination/source/opacity are unchanged.
+    int registersLeft = 4;
+    const int selectedSlot = GetSelectedSlot();
+    // Pass 0 visits only the selected slot; pass 1 sweeps round-robin from
+    // the cursor. This guarantees the selected card registers first and
+    // that deferred slots are not starved by the priority pass.
+    for (int pass = 0; pass < 2 && registersLeft > 0; ++pass)
     {
-        const int slot = drawIndex;
-        int index = ResolveGroupIndex(slot);
-        HWND source = (index >= 0) ? g_groups[index].representativeWindow : nullptr;
-        if (!source || !IsWindow(source))
+        const int passCount = (pass == 0) ? 1 : slotCount;
+        for (int drawIndex = 0; drawIndex < passCount && registersLeft > 0;
+             ++drawIndex)
         {
-            UnregisterThumbnailSlot(slot);
-            continue;
-        }
+            const int slot = (pass == 0)
+                ? selectedSlot
+                : (g_thumbnailSlotCursor + drawIndex) % slotCount;
+            if (slot < 0 || slot >= slotCount)
+                continue;
+            int index = ResolveGroupIndex(slot);
+            HWND source = (index >= 0) ? g_groups[index].representativeWindow : nullptr;
+            if (!source || !IsWindow(source))
+            {
+                UnregisterThumbnailSlot(slot);
+                continue;
+            }
+            if (g_thumbnailSlots[slot].source == source &&
+                g_thumbnailSlots[slot].thumbnail)
+                continue;
 
-        if (g_thumbnailSlots[slot].source != source)
-        {
             UnregisterThumbnailSlot(slot);
             HTHUMBNAIL thumbnail = nullptr;
             if (SUCCEEDED(g_dwmRegisterThumbnail(g_selector, source, &thumbnail)))
@@ -6001,7 +6057,29 @@ static void UpdateThumbnailSlots()
                         g_thumbnailSlots[slot].sourceHeight = thumbnailSize.cy;
                     }
                 }
+                --registersLeft;
+                if (pass == 1)
+                    g_thumbnailSlotCursor = (slot + 1) % slotCount;
             }
+        }
+    }
+
+    for (int slot = 0; slot < slotCount; ++slot)
+    {
+        int index = ResolveGroupIndex(slot);
+        HWND source = (index >= 0) ? g_groups[index].representativeWindow : nullptr;
+        if (!source || !IsWindow(source))
+        {
+            UnregisterThumbnailSlot(slot);
+            continue;
+        }
+        if (!g_thumbnailSlots[slot].thumbnail ||
+            g_thumbnailSlots[slot].source != source)
+        {
+            // Deferred re-registration must not leave a stale thumbnail
+            // drawing the previous window: drop it now, register next frame.
+            UnregisterThumbnailSlot(slot);
+            continue;
         }
 
         RECT area = TransformSceneRect(GetSlotPreviewRect(slot));
@@ -6015,7 +6093,7 @@ static void UpdateThumbnailSlots()
         UpdateThumbnailProperties(slot, area, source);
     }
 
-    for (int slot = GetCarouselSlotCount(); slot < kMaxCarouselSlots; ++slot)
+    for (int slot = slotCount; slot < kMaxCarouselSlots; ++slot)
         UnregisterThumbnailSlot(slot);
 }
 
@@ -6735,6 +6813,18 @@ static void NotePaintDuration(double paintMs)
     }
 }
 
+// Learn the total cost of a RunFrame (motion, thumbnails, controls, paint).
+// The wake lead in NextSampleTimeMs uses this, not paint alone: waking only
+// one paint-duration early still delivered frames after the vblank whenever
+// thumbnail IPC or motion pushed the total past the lead.
+static void NoteFrameWorkDuration(double workMs)
+{
+    if (!(workMs >= 0.0) || workMs > 1000.0)
+        return;
+    const double alpha = g_frameStats.frames < 8 ? 0.35 : 0.12;
+    g_frameWorkEmaMs = g_frameWorkEmaMs * (1.0 - alpha) + workMs * alpha;
+}
+
 static double NextSampleTimeMs(double now, double* wakeMs)
 {
     double vblank = 0.0, period = 0.0;
@@ -6748,12 +6838,14 @@ static double NextSampleTimeMs(double now, double* wakeMs)
         const double sample = vblank + ceil((minimum - vblank) / period) * period;
         if (wakeMs)
         {
-            // Wake early enough to finish painting before the target vblank:
-            // one refresh period was not enough when the thread woke late
-            // (busy CPU/GPU under video playback), which showed as judder.
-            // Lead time follows the learned paint cost, clamped to [1, 6] ms
-            // and never more than half the refresh period.
-            double leadMs = std::max(1.0, std::min(6.0, g_paintCostEmaMs + 1.0));
+            // Wake early enough to finish the whole frame before the target
+            // vblank. Lead time follows the learned total frame work
+            // (motion + thumbnails + paint), clamped to [1, 8] ms and never
+            // more than half the refresh period. Waking by paint cost alone
+            // delivered late whenever thumbnail IPC pushed the total past
+            // the lead, which showed as judder under video playback.
+            const double workMs = std::max(g_frameWorkEmaMs, g_paintCostEmaMs);
+            double leadMs = std::max(1.0, std::min(8.0, workMs + 1.0));
             leadMs = std::min(leadMs, period * 0.5);
             *wakeMs = std::max(now, sample - leadMs);
         }
@@ -6888,8 +6980,12 @@ static void RunFrame()
         return;
     }
 
-    const double now = QpcNowMs();
+    const double frameStartMs = QpcNowMs();
+    const double now = frameStartMs;
     g_lastWakeMs = now;
+    // The vblank sample only schedules the *next* wake (via g_lastSampleMs
+    // inside NextSampleTimeMs). Animation progress below reads real QPC
+    // time through FrameClockNow(), never this theoretical sample.
     g_frameTimeMs = NextSampleTimeMs(now, nullptr);
     g_lastSampleMs = g_frameTimeMs;
 
@@ -6912,6 +7008,8 @@ static void RunFrame()
         InvalidateSelectorForFrame();
         UpdateWindow(g_selector);
     }
+
+    NoteFrameWorkDuration(QpcNowMs() - frameStartMs);
 
     if (IsSelectionExpansionActive())
     {
@@ -8487,6 +8585,7 @@ static bool CreateSelector(bool shiftHeld)
     }
 
     g_selectorOpening = false;
+    BeginUiThreadBoost();
     ArmFramePump();
     if (!SetTimer(g_selector, kActivityTimerId, 250, nullptr))
         Wh_Log(L"SetTimer activity failed: %lu", GetLastError());
@@ -8499,6 +8598,7 @@ static void HideSelectorForSession()
 {
     if (!g_selector || !IsWindow(g_selector))
         return;
+    EndUiThreadBoost();
     InterlockedExchange(&g_selectionTransitionActive, 0);
     KillTimer(g_selector, kTabRepeatTimerId);
     DisarmFramePump();
@@ -9968,6 +10068,53 @@ static DWORD WINAPI InputThreadProc(LPVOID)
     return 0;
 }
 
+static void ResolveMmcssFunctions()
+{
+    if (g_mmcssResolved)
+        return;
+    g_mmcssResolved = true;
+    HMODULE avrt = GetModuleHandleW(L"avrt.dll");
+    if (!avrt)
+        avrt = LoadLibraryW(L"avrt.dll");
+    if (!avrt)
+        return;
+    g_pAvSetMmThreadCharacteristics =
+        reinterpret_cast<AvSetMmThreadCharacteristicsFn>(
+            GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW"));
+    g_pAvRevertMmThreadCharacteristics =
+        reinterpret_cast<AvRevertMmThreadCharacteristicsFn>(
+            GetProcAddress(avrt, "AvRevertMmThreadCharacteristics"));
+}
+
+static void BeginUiThreadBoost()
+{
+    if (g_mmcssActive)
+        return;
+    ResolveMmcssFunctions();
+    if (!g_pAvSetMmThreadCharacteristics ||
+        !g_pAvRevertMmThreadCharacteristics)
+        return;
+    DWORD taskIndex = 0;
+    HANDLE handle = g_pAvSetMmThreadCharacteristics(L"Pro Audio", &taskIndex);
+    if (!handle)
+        return;
+    g_mmcssHandle = handle;
+    g_mmcssPrevPriority = GetThreadPriority(GetCurrentThread());
+    g_mmcssActive = true;
+}
+
+static void EndUiThreadBoost()
+{
+    if (!g_mmcssActive)
+        return;
+    if (g_pAvRevertMmThreadCharacteristics && g_mmcssHandle)
+        g_pAvRevertMmThreadCharacteristics(g_mmcssHandle);
+    g_mmcssHandle = nullptr;
+    // Restore the priority the thread had before MMCSS raised it.
+    SetThreadPriority(GetCurrentThread(), g_mmcssPrevPriority);
+    g_mmcssActive = false;
+}
+
 static bool InitializeUiThreadState()
 {
     g_frostedBackdrop.emplace();
@@ -10011,6 +10158,7 @@ static void ShutdownUiThreadState()
     else
         CleanupKeyboardState();
 
+    EndUiThreadBoost();
     ShutdownPersistentSelector();
     ShutdownFramePump();
     UnregisterSelectorClasses();
