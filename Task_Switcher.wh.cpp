@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -866,6 +866,8 @@ static D2D1_RECT_F g_frameDrawn = {}; // last rect on screen
 static float g_frameStartSides = 1.0f;
 static float g_frameSides = 1.0f;     // 0 = only the travelling edges, 1 = closed
 static bool g_frameHorizontal = true;
+static bool g_frameJump = false;      // diagonal: vanish and reappear
+static POINT g_hoverMousePt = {};     // hover selects only if the mouse moved
 static double g_staticSelectionStartTime = 0.0;
 static bool g_staticSelectionAnimating = false;
 static float g_staticScaleFrom[3] = { 1.0f, 1.0f, 1.0f };
@@ -6653,14 +6655,20 @@ static void PaintSelectionFrameD2D()
             g_frameStartSides = g_frameSides;
             g_frameHorizontal = fabsf(target.left - g_frameFrom.left) >=
                                 fabsf(target.top - g_frameFrom.top);
+            const int columns = std::max(1, ComputeGridMetrics().columns);
+            g_frameJump = slot % columns != g_frameSlot % columns &&
+                          slot / columns != g_frameSlot / columns;
             g_frameStartMs = FrameClockNow();
             g_frameAnimating = true;
+            if (g_frameJump)
+                g_frameHorizontal = true;
         }
         g_frameSlot = slot;
     }
 
     D2D1_RECT_F r = target;
     float sides = 1.0f;
+    float alpha = 1.0f;
     if (g_frameAnimating)
     {
         const float p = ElapsedFraction(g_frameStartMs, AnimationDuration(280.0f));
@@ -6669,7 +6677,22 @@ static void PaintSelectionFrameD2D()
         const float trail = EaseSmooth(Clamp01((p - 0.20f) / 0.60f));
         const float cross = EaseSmooth(Clamp01(p / 0.80f));
         const D2D1_RECT_F& from = g_frameFrom;
-        if (g_frameHorizontal)
+        if (g_frameJump)
+        {
+            // First half closes at the old card, second half opens at the new one.
+            const bool leaving = p < 0.45f;
+            const float q = Clamp01((p - 0.45f) / 0.55f);
+            r = leaving ? from : target;
+            const float width = leaving
+                ? 1.0f - 0.8f * EaseInCubic(Clamp01(p / 0.45f))
+                : 0.2f + 0.8f * EaseOutCubic(Clamp01(q / 0.65f));
+            const float centerX = (r.left + r.right) * 0.5f;
+            const float half = (r.right - r.left) * 0.5f * width;
+            r.left = centerX - half;
+            r.right = centerX + half;
+            alpha = leaving ? 1.0f - Clamp01(p / 0.45f) : Clamp01(q / 0.4f);
+        }
+        else if (g_frameHorizontal)
         {
             const bool forward = target.left >= from.left;
             r.left = LerpFloat(from.left, target.left, forward ? trail : lead);
@@ -6694,6 +6717,7 @@ static void PaintSelectionFrameD2D()
             g_frameAnimating = false;
             sides = 1.0f;
             r = target;
+            alpha = 1.0f;
         }
         else
         {
@@ -6703,7 +6727,7 @@ static void PaintSelectionFrameD2D()
     g_frameDrawn = r;
     g_frameSides = sides;
 
-    g_d2dBrush->SetColor(D2D1::ColorF(0.38f, 0.66f, 0.90f, 0.95f));
+    g_d2dBrush->SetColor(D2D1::ColorF(0.38f, 0.66f, 0.90f, 0.95f * alpha));
     const float stroke = DpiPx(2.0f);
     const D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(r, radius, radius);
     if (sides >= 1.0f)
@@ -7833,6 +7857,7 @@ static bool CreateSelector(bool shiftHeld)
         return false;
 
     g_selectorOpening = true;
+    GetCursorPos(&g_hoverMousePt);
     g_selectorOriginWindow = GetForegroundWindow();
     MarkSelectorActivity();
 
@@ -8748,6 +8773,21 @@ static void UiHandleMouseMove()
     g_backgroundSpotlightActive = PtInRect(&clientRect, pt) &&
                                    IsBackgroundSpotlightAllowed();
     UpdateHoveredSlot(pt);
+    const POINT mouseScreen = {
+        static_cast<LONG>(static_cast<ULONG>(static_cast<ULONG64>(packed) & 0xFFFFFFFFULL)),
+        static_cast<LONG>(static_cast<ULONG>((static_cast<ULONG64>(packed) >> 32) & 0xFFFFFFFFULL))
+    };
+    if (mouseScreen.x != g_hoverMousePt.x || mouseScreen.y != g_hoverMousePt.y)
+    {
+        g_hoverMousePt = mouseScreen;
+        if (IsGridLayout() && g_hoveredSlot >= 0 && g_hoveredSlot != g_selected &&
+            !g_mousePressActive && !g_cardExitActive &&
+            g_selectorAnimation != SelectorAnimationState::Closing &&
+            g_selectorAnimation != SelectorAnimationState::SelectionExpansion)
+        {
+            StartSlide(g_hoveredSlot - g_selected);
+        }
+    }
     if (g_backgroundSpotlightActive)
         RequestFrame();
     if (pointerInsideSelector)
