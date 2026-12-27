@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -614,6 +614,14 @@ static CardMotionStyle g_cardMotionStyle = CardMotionStyle::Smooth;
 static int g_cardMotionSpeedPercent = 100;
 static bool g_expandSelectedWindow = true;
 static int g_animationFps = kDefaultAnimationFps;
+// Effective frame rate actually served by the pump. Starts at the configured
+// target and steps down under sustained load (120 -> 60 -> 40) so a busy GPU
+// (e.g. an HD video on older hardware) yields steady frames instead of
+// judder; it recovers upward once frames fit the budget again.
+static int g_effectiveFps = kDefaultAnimationFps;
+static double g_paintCostEmaMs = 2.0; // typical paint cost, learned per frame
+static int g_overBudgetStreak = 0;
+static int g_underBudgetStreak = 0;
 
 static int GetCarouselCenterSlot();
 static int GetCarouselSlotCount();
@@ -684,6 +692,7 @@ static void LoadTaskSwitcherSettings()
     g_animationSpeedPercent = (speed == L"75" ? 75 : speed == L"125" ? 125 : speed == L"150" ? 150 : 100);
     std::wstring mode = read(L"Animation.PerformanceMode");
     g_animationFps = mode == L"balanced" ? 90 : kDefaultAnimationFps;
+    g_effectiveFps = g_animationFps;
 
     std::wstring style = read(L"Animation.Style");
     g_animationStyle = style == L"Bouncy" ? AnimationStyle::Bouncy
@@ -6682,6 +6691,50 @@ static bool QueryVBlank(double& vblankMs, double& periodMs)
     return info.qpcVBlank != 0 && periodMs > 3.0 && periodMs < 40.0;
 }
 
+static int EffectiveFps()
+{
+    return std::max(1, g_effectiveFps);
+}
+
+// Feed one measured paint duration into the load estimate. Three consecutive
+// over-budget paints step the served rate down (never below 40, never above
+// the configured target); forty consecutive comfortable paints step it back
+// up. The paint-cost EMA also drives how early the pump wakes before vblank.
+static void NotePaintDuration(double paintMs)
+{
+    if (!(paintMs >= 0.0) || paintMs > 1000.0)
+        return;
+    // Learn typical cost quickly at first, then smooth out spikes.
+    const double alpha = g_frameStats.frames < 8 ? 0.35 : 0.12;
+    g_paintCostEmaMs = g_paintCostEmaMs * (1.0 - alpha) + paintMs * alpha;
+
+    const double budgetMs = 1000.0 / static_cast<double>(EffectiveFps());
+    if (paintMs > budgetMs)
+    {
+        ++g_overBudgetStreak;
+        g_underBudgetStreak = 0;
+    }
+    else
+    {
+        ++g_underBudgetStreak;
+        g_overBudgetStreak = 0;
+    }
+
+    if (g_overBudgetStreak >= 3 && g_effectiveFps > 40)
+    {
+        g_effectiveFps = std::max(40, g_effectiveFps / 2);
+        g_overBudgetStreak = 0;
+        g_underBudgetStreak = 0;
+    }
+    else if (g_underBudgetStreak >= 40 && g_effectiveFps < g_animationFps)
+    {
+        // Step back up one rung at a time toward the configured target.
+        const int doubled = g_effectiveFps * 2;
+        g_effectiveFps = std::min(g_animationFps, std::max(g_effectiveFps + 1, doubled));
+        g_underBudgetStreak = 0;
+    }
+}
+
 static double NextSampleTimeMs(double now, double* wakeMs)
 {
     double vblank = 0.0, period = 0.0;
@@ -6689,15 +6742,24 @@ static double NextSampleTimeMs(double now, double* wakeMs)
     {
         const double refreshHz = 1000.0 / period;
         const int step = std::max(1, static_cast<int>(
-            floor(refreshHz / static_cast<double>(g_animationFps) + 0.5)));
+            floor(refreshHz / static_cast<double>(EffectiveFps()) + 0.5)));
         const double minimum = std::max(now + 1.0,
             g_lastSampleMs + (static_cast<double>(step) - 0.5) * period);
         const double sample = vblank + ceil((minimum - vblank) / period) * period;
         if (wakeMs)
-            *wakeMs = std::max(now, sample - period + 1.0);
+        {
+            // Wake early enough to finish painting before the target vblank:
+            // one refresh period was not enough when the thread woke late
+            // (busy CPU/GPU under video playback), which showed as judder.
+            // Lead time follows the learned paint cost, clamped to [1, 6] ms
+            // and never more than half the refresh period.
+            double leadMs = std::max(1.0, std::min(6.0, g_paintCostEmaMs + 1.0));
+            leadMs = std::min(leadMs, period * 0.5);
+            *wakeMs = std::max(now, sample - leadMs);
+        }
         return sample;
     }
-    const double interval = 1000.0 / static_cast<double>(g_animationFps);
+    const double interval = 1000.0 / static_cast<double>(EffectiveFps());
     if (wakeMs)
         *wakeMs = std::max(now, g_lastWakeMs + interval);
     return now;
@@ -8090,8 +8152,9 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
         ++g_frameStats.frames;
         g_frameStats.totalMs += paintMs;
         g_frameStats.maxMs = std::max(g_frameStats.maxMs, paintMs);
-        if (paintMs > 1000.0 / g_animationFps)
+        if (paintMs > 1000.0 / static_cast<double>(EffectiveFps()))
             ++g_frameStats.slow;
+        NotePaintDuration(paintMs);
         return 0;
     }
 
@@ -8454,8 +8517,11 @@ static void HideSelectorForSession()
                IsGridLayout() ? L"Grid" : L"Carousel",
                g_frameStats.frames, g_frameStats.partial,
                g_frameStats.totalMs / g_frameStats.frames, g_frameStats.maxMs,
-               g_frameStats.slow, 1000.0 / g_animationFps);
+               g_frameStats.slow, 1000.0 / static_cast<double>(EffectiveFps()));
         g_frameStats = FrameStats{};
+        g_effectiveFps = g_animationFps;
+        g_overBudgetStreak = 0;
+        g_underBudgetStreak = 0;
     }
     g_frameSlot = -1;
     g_frameAnimating = false;
