@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -861,7 +861,7 @@ static float g_closeStartPresence = 1.0f;
 static float g_carouselSpread = 1.0f;
 static float g_cardSnapScale = 1.0f;
 static int g_staticPreviousSelected = -1;
-// Grid selection frame (stretches from card to card).
+// Grid selection frame (closes on one card, opens on the next).
 static int g_frameSlot = -1;          // slot the frame is heading to
 static bool g_frameAnimating = false;
 static double g_frameStartMs = 0.0;
@@ -869,9 +869,14 @@ static D2D1_RECT_F g_frameFrom = {};
 static D2D1_RECT_F g_frameDrawn = {}; // last rect on screen
 static float g_frameStartSides = 1.0f;
 static float g_frameSides = 1.0f;     // 0 = only the travelling edges, 1 = closed
-static bool g_frameHorizontal = true;
-static bool g_frameJump = false;      // diagonal: vanish and reappear
 static POINT g_hoverMousePt = {};     // hover selects only if the mouse moved
+// Paint timing, logged when the selector closes.
+struct FrameStats
+{
+    int frames = 0, partial = 0, slow = 0;
+    double totalMs = 0.0, maxMs = 0.0;
+};
+static FrameStats g_frameStats;
 static double g_staticSelectionStartTime = 0.0;
 static bool g_staticSelectionAnimating = false;
 static float g_staticScaleFrom[3] = { 1.0f, 1.0f, 1.0f };
@@ -1661,6 +1666,23 @@ static ID2D1PathGeometry* g_closeButtonGeometry = nullptr;
 static ID2D1Layer* g_sceneLayer = nullptr;
 static ID2D1Layer* g_cardExitLayer = nullptr;
 static ID2D1Layer* g_closeLayer = nullptr;
+static ID2D1Layer* g_shadowLayer = nullptr;
+// Shadow masks are built once per card size and only moved afterwards.
+struct ShadowMask
+{
+    float width = 0.0f, height = 0.0f, radius = 0.0f;
+    ID2D1GeometryGroup* geometry = nullptr;
+};
+static ShadowMask g_shadowMasks[4];
+static int g_shadowMaskNext = 0;
+// Grid shadows are rendered once per card size and then copied.
+struct ShadowBitmap
+{
+    float width = 0.0f, height = 0.0f, radius = 0.0f;
+    ID2D1Bitmap* bitmap = nullptr;
+};
+static ShadowBitmap g_shadowBitmaps[4];
+static int g_shadowBitmapNext = 0;
 static ID2D1RoundedRectangleGeometry* g_cardMaskGeometry = nullptr;
 static D2D1_ROUNDED_RECT g_cardMaskKey = {};
 static RECT g_closeButtonGeometryRect = {};
@@ -4286,6 +4308,17 @@ static void ReleaseCachedD2DObjects()
     if (g_sceneLayer) { g_sceneLayer->Release(); g_sceneLayer = nullptr; }
     if (g_cardExitLayer) { g_cardExitLayer->Release(); g_cardExitLayer = nullptr; }
     if (g_closeLayer) { g_closeLayer->Release(); g_closeLayer = nullptr; }
+    if (g_shadowLayer) { g_shadowLayer->Release(); g_shadowLayer = nullptr; }
+    for (ShadowMask& mask : g_shadowMasks)
+    {
+        if (mask.geometry) mask.geometry->Release();
+        mask = ShadowMask{};
+    }
+    for (ShadowBitmap& entry : g_shadowBitmaps)
+    {
+        if (entry.bitmap) entry.bitmap->Release();
+        entry = ShadowBitmap{};
+    }
     if (g_cardMaskGeometry) { g_cardMaskGeometry->Release(); g_cardMaskGeometry = nullptr; }
     g_cardMaskKey = D2D1_ROUNDED_RECT();
 }
@@ -5397,11 +5430,50 @@ static void PaintCardShadowGDI(HDC hdc, const RECT& cardRect, int radius,
          corner, corner, mid, mid);
 }
 
-static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strength)
-{
-    if (!g_d2dRenderTarget || !g_d2dBrush || !g_d2dFactory || strength <= 0.0f)
-        return;
+static ID2D1Layer* AcquireD2DLayer(ID2D1Layer*& slot);
 
+static ID2D1GeometryGroup* GetShadowMask(float width, float height, float radius,
+                                         float reach)
+{
+    for (const ShadowMask& mask : g_shadowMasks)
+    {
+        if (mask.geometry && mask.width == width && mask.height == height &&
+            mask.radius == radius)
+            return mask.geometry;
+    }
+
+    ID2D1RectangleGeometry* outer = nullptr;
+    ID2D1RoundedRectangleGeometry* card = nullptr;
+    ID2D1GeometryGroup* group = nullptr;
+    if (SUCCEEDED(g_d2dFactory->CreateRectangleGeometry(
+            D2D1::RectF(-reach, -reach, width + reach, height + reach), &outer)) &&
+        outer &&
+        SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, width - 0.5f, height - 0.5f),
+                              radius, radius), &card)) && card)
+    {
+        ID2D1Geometry* parts[2] = { outer, card };
+        if (FAILED(g_d2dFactory->CreateGeometryGroup(
+                D2D1_FILL_MODE_ALTERNATE, parts, 2, &group)))
+            group = nullptr;
+    }
+    // The group keeps its own references.
+    if (card) card->Release();
+    if (outer) outer->Release();
+    if (!group)
+        return nullptr;
+
+    ShadowMask& slot = g_shadowMasks[g_shadowMaskNext];
+    g_shadowMaskNext = (g_shadowMaskNext + 1) % 4;
+    if (slot.geometry) slot.geometry->Release();
+    slot = ShadowMask{ width, height, radius, group };
+    return group;
+}
+
+static void DrawShadowLayers(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
+                             ID2D1Layer* layer, ID2D1GeometryGroup* maskGroup,
+                             const D2D1_RECT_F& card, float radius, float strength)
+{
     const float sigma = ShadowSigmaPx();
     const float offsetY = ShadowOffsetPx();
     const int kLayers = 12;
@@ -5418,40 +5490,12 @@ static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strengt
         alphas[k] = std::max(0.0f, 1.0f - (1.0f - here) / (1.0f - outer));
     }
 
-    const float left = static_cast<float>(cardRect.left);
-    const float top = static_cast<float>(cardRect.top);
-    const float right = static_cast<float>(cardRect.right);
-    const float bottom = static_cast<float>(cardRect.bottom);
-
-    ID2D1RectangleGeometry* outerGeometry = nullptr;
-    ID2D1RoundedRectangleGeometry* cardGeometry = nullptr;
-    ID2D1GeometryGroup* maskGroup = nullptr;
-    ID2D1Layer* layer = nullptr;
-    const float reach = spreadMax + offsetY + 2.0f;
-    if (SUCCEEDED(g_d2dFactory->CreateRectangleGeometry(
-            D2D1::RectF(left - reach, top - reach, right + reach, bottom + reach),
-            &outerGeometry)) && outerGeometry &&
-        SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
-            D2D1::RoundedRect(D2D1::RectF(left + 0.5f, top + 0.5f,
-                                          right - 0.5f, bottom - 0.5f),
-                              radius, radius), &cardGeometry)) && cardGeometry)
+    const bool masked = layer && maskGroup;
+    if (masked)
     {
-        ID2D1Geometry* geometries[2] = { outerGeometry, cardGeometry };
-        if (SUCCEEDED(g_d2dFactory->CreateGeometryGroup(
-                D2D1_FILL_MODE_ALTERNATE, geometries, 2, &maskGroup)) && maskGroup &&
-            SUCCEEDED(g_d2dRenderTarget->CreateLayer(nullptr, &layer)) && layer)
-        {
-            D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
-                D2D1::InfiniteRect(), maskGroup,
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(),
-                1.0f, nullptr, D2D1_LAYER_OPTIONS_NONE);
-            g_d2dRenderTarget->PushLayer(&parameters, layer);
-        }
-        else
-        {
-            if (maskGroup) { maskGroup->Release(); maskGroup = nullptr; }
-            if (layer) { layer->Release(); layer = nullptr; }
-        }
+        target->PushLayer(D2D1::LayerParameters(
+            D2D1::InfiniteRect(), maskGroup, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::Matrix3x2F::Translation(card.left, card.top)), layer);
     }
 
     for (int k = kLayers - 1; k >= 0; --k)
@@ -5460,19 +5504,98 @@ static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strengt
             continue;
         const float spread = spreadMin + step * k;
         const float rr = std::max(0.0f, radius + spread);
-        g_d2dBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, alphas[k]));
-        D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(
-            D2D1::RectF(left - spread, top + offsetY - spread,
-                        right + spread, bottom + offsetY + spread), rr, rr);
-        g_d2dRenderTarget->FillRoundedRectangle(&shape, g_d2dBrush);
+        brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, alphas[k]));
+        const D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(
+            D2D1::RectF(card.left - spread, card.top + offsetY - spread,
+                        card.right + spread, card.bottom + offsetY + spread), rr, rr);
+        target->FillRoundedRectangle(&shape, brush);
     }
 
-    if (layer)
-        g_d2dRenderTarget->PopLayer();
+    if (masked)
+        target->PopLayer();
+}
+
+static float ShadowReachPx()
+{
+    return ceilf(2.6f * ShadowSigmaPx() + ShadowOffsetPx() + 2.0f);
+}
+
+static const float kShadowBitmapStrength = 0.55f;
+
+static ID2D1Bitmap* GetShadowBitmap(float width, float height, float radius)
+{
+    for (const ShadowBitmap& entry : g_shadowBitmaps)
+    {
+        if (entry.bitmap && entry.width == width && entry.height == height &&
+            entry.radius == radius)
+            return entry.bitmap;
+    }
+
+    const float pad = ShadowReachPx();
+    ID2D1BitmapRenderTarget* offscreen = nullptr;
+    if (FAILED(g_d2dRenderTarget->CreateCompatibleRenderTarget(
+            D2D1::SizeF(width + pad * 2.0f, height + pad * 2.0f), &offscreen)) ||
+        !offscreen)
+        return nullptr;
+
+    ID2D1SolidColorBrush* brush = nullptr;
+    ID2D1Layer* layer = nullptr;
+    ID2D1Bitmap* bitmap = nullptr;
+    ID2D1GeometryGroup* mask = GetShadowMask(width, height, radius, pad);
+    if (mask &&
+        SUCCEEDED(offscreen->CreateSolidColorBrush(
+            D2D1::ColorF(D2D1::ColorF::Black), &brush)) && brush &&
+        SUCCEEDED(offscreen->CreateLayer(nullptr, &layer)) && layer)
+    {
+        offscreen->BeginDraw();
+        offscreen->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        DrawShadowLayers(offscreen, brush, layer, mask,
+                         D2D1::RectF(pad, pad, pad + width, pad + height),
+                         radius, kShadowBitmapStrength);
+        if (SUCCEEDED(offscreen->EndDraw()) && FAILED(offscreen->GetBitmap(&bitmap)))
+            bitmap = nullptr;
+    }
     if (layer) layer->Release();
-    if (maskGroup) maskGroup->Release();
-    if (cardGeometry) cardGeometry->Release();
-    if (outerGeometry) outerGeometry->Release();
+    if (brush) brush->Release();
+    offscreen->Release();
+    if (!bitmap)
+        return nullptr;
+
+    ShadowBitmap& slot = g_shadowBitmaps[g_shadowBitmapNext];
+    g_shadowBitmapNext = (g_shadowBitmapNext + 1) % 4;
+    if (slot.bitmap) slot.bitmap->Release();
+    slot = ShadowBitmap{ width, height, radius, bitmap };
+    return bitmap;
+}
+
+static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strength)
+{
+    if (!g_d2dRenderTarget || !g_d2dBrush || !g_d2dFactory || strength <= 0.0f)
+        return;
+
+    const D2D1_RECT_F card = D2D1::RectF(
+        static_cast<float>(cardRect.left), static_cast<float>(cardRect.top),
+        static_cast<float>(cardRect.right), static_cast<float>(cardRect.bottom));
+    const float width = card.right - card.left;
+    const float height = card.bottom - card.top;
+    const float pad = ShadowReachPx();
+
+    // Carousel cards change size every frame, so caching only pays off in Grid.
+    ID2D1Bitmap* cached = IsGridLayout()
+        ? GetShadowBitmap(width, height, radius) : nullptr;
+    if (cached)
+    {
+        const D2D1_RECT_F dest = D2D1::RectF(card.left - pad, card.top - pad,
+                                             card.right + pad, card.bottom + pad);
+        g_d2dRenderTarget->DrawBitmap(cached, &dest,
+            std::min(1.0f, strength / kShadowBitmapStrength),
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        return;
+    }
+
+    ID2D1GeometryGroup* mask = GetShadowMask(width, height, radius, pad);
+    ID2D1Layer* layer = mask ? AcquireD2DLayer(g_shadowLayer) : nullptr;
+    DrawShadowLayers(g_d2dRenderTarget, g_d2dBrush, layer, mask, card, radius, strength);
 }
 
 static void UnregisterThumbnailSlot(int slot)
@@ -6340,8 +6463,45 @@ static double NextSampleTimeMs(double now, double* wakeMs)
     return now;
 }
 
+// While only the selection frame moves, repaint just the two cards involved.
+static bool InvalidateFrameAreaOnly()
+{
+    static int lastSelected = -1, lastHovered = -1, lastCount = -1;
+    static bool lastClose = false;
+    const int count = static_cast<int>(g_groups.size());
+    const bool unchanged = lastSelected == g_selected && lastHovered == g_hoveredSlot &&
+        lastClose == g_hoveredCloseButton && lastCount == count;
+    lastSelected = g_selected;
+    lastHovered = g_hoveredSlot;
+    lastClose = g_hoveredCloseButton;
+    lastCount = count;
+
+    if (!unchanged || !IsGridLayout() || !g_frameAnimating ||
+        IsFullscreenBackdropActive() || g_staticSelectionAnimating ||
+        g_layoutTransitionActive || g_cardExitActive ||
+        (g_selectorAnimation != SelectorAnimationState::Open &&
+         g_selectorAnimation != SelectorAnimationState::SelectionChange) ||
+        g_selected < 0 || g_selected >= count)
+        return false;
+
+    RECT dirty = GetSlotCardRect(g_selected);
+    const RECT from = {
+        static_cast<LONG>(floorf(g_frameFrom.left)),
+        static_cast<LONG>(floorf(g_frameFrom.top)),
+        static_cast<LONG>(ceilf(g_frameFrom.right)),
+        static_cast<LONG>(ceilf(g_frameFrom.bottom))
+    };
+    UnionRect(&dirty, &dirty, &from);
+    const int extra = ScaleLayoutPx(10.0f);
+    InflateRect(&dirty, extra, extra);
+    InvalidateRect(g_selector, &dirty, FALSE);
+    return true;
+}
+
 static void InvalidateSelectorForFrame()
 {
+    if (InvalidateFrameAreaOnly())
+        return;
     if (IsFullscreenBackdropActive() && g_fsSharpD2D && g_fsBlurD2D &&
         !g_selectionExpansionActive &&
         g_scenePresence >= 1.0f && g_scenePresence <= 1.0001f)
@@ -6657,15 +6817,8 @@ static void PaintSelectionFrameD2D()
             // Start from what is on screen, so quick Tab presses don't jump.
             g_frameFrom = g_frameDrawn;
             g_frameStartSides = g_frameSides;
-            g_frameHorizontal = fabsf(target.left - g_frameFrom.left) >=
-                                fabsf(target.top - g_frameFrom.top);
-            const int columns = std::max(1, ComputeGridMetrics().columns);
-            g_frameJump = slot % columns != g_frameSlot % columns &&
-                          slot / columns != g_frameSlot / columns;
             g_frameStartMs = FrameClockNow();
             g_frameAnimating = true;
-            if (g_frameJump)
-                g_frameHorizontal = true;
         }
         g_frameSlot = slot;
     }
@@ -6676,43 +6829,19 @@ static void PaintSelectionFrameD2D()
     if (g_frameAnimating)
     {
         const float p = ElapsedFraction(g_frameStartMs, AnimationDuration(280.0f));
-        // The front edge leaves first and the back edge catches up: the stretch.
-        const float lead = EaseOutCubic(Clamp01(p / 0.60f));
-        const float trail = EaseSmooth(Clamp01((p - 0.20f) / 0.60f));
-        const float cross = EaseSmooth(Clamp01(p / 0.80f));
-        const D2D1_RECT_F& from = g_frameFrom;
-        if (g_frameJump)
-        {
-            // First half closes at the old card, second half opens at the new one.
-            const bool leaving = p < 0.45f;
-            const float q = Clamp01((p - 0.45f) / 0.55f);
-            r = leaving ? from : target;
-            const float width = leaving
-                ? 1.0f - 0.8f * EaseInCubic(Clamp01(p / 0.45f))
-                : 0.2f + 0.8f * EaseOutCubic(Clamp01(q / 0.65f));
-            const float centerX = (r.left + r.right) * 0.5f;
-            const float half = (r.right - r.left) * 0.5f * width;
-            r.left = centerX - half;
-            r.right = centerX + half;
-            alpha = leaving ? 1.0f - Clamp01(p / 0.45f) : Clamp01(q / 0.4f);
-        }
-        else if (g_frameHorizontal)
-        {
-            const bool forward = target.left >= from.left;
-            r.left = LerpFloat(from.left, target.left, forward ? trail : lead);
-            r.right = LerpFloat(from.right, target.right, forward ? lead : trail);
-            r.top = LerpFloat(from.top, target.top, cross);
-            r.bottom = LerpFloat(from.bottom, target.bottom, cross);
-        }
-        else
-        {
-            const bool forward = target.top >= from.top;
-            r.top = LerpFloat(from.top, target.top, forward ? trail : lead);
-            r.bottom = LerpFloat(from.bottom, target.bottom, forward ? lead : trail);
-            r.left = LerpFloat(from.left, target.left, cross);
-            r.right = LerpFloat(from.right, target.right, cross);
-        }
-        // Old sides retract, then new ones grow out of the two moved edges.
+        // First half closes at the old card, second half opens at the new one.
+        const bool leaving = p < 0.45f;
+        const float q = Clamp01((p - 0.45f) / 0.55f);
+        r = leaving ? g_frameFrom : target;
+        const float width = leaving
+            ? 1.0f - 0.8f * EaseInCubic(Clamp01(p / 0.45f))
+            : 0.2f + 0.8f * EaseOutCubic(Clamp01(q / 0.65f));
+        const float centerX = (r.left + r.right) * 0.5f;
+        const float half = (r.right - r.left) * 0.5f * width;
+        r.left = centerX - half;
+        r.right = centerX + half;
+        alpha = leaving ? 1.0f - Clamp01(p / 0.45f) : Clamp01(q / 0.4f);
+        // Old sides retract, then new ones grow out of the top and bottom edges.
         sides = p < 0.65f
             ? g_frameStartSides * (1.0f - Clamp01(p / 0.20f))
             : EaseOutCubic(Clamp01((p - 0.65f) / 0.35f));
@@ -6740,24 +6869,16 @@ static void PaintSelectionFrameD2D()
         return;
     }
 
-    // Open frame: clip the outline to two bands, one per travelling edge.
-    const float length = g_frameHorizontal ? r.bottom - r.top : r.right - r.left;
+    // Open frame: clip the outline to a top band and a bottom band.
+    const float length = r.bottom - r.top;
     const float corner = std::min(radius, length * 0.5f);
     const float depth = corner + (length * 0.5f - corner) * sides;
     for (int edge = 0; edge < 2; ++edge)
     {
         D2D1_RECT_F clip = D2D1::RectF(r.left - stroke, r.top - stroke,
                                        r.right + stroke, r.bottom + stroke);
-        if (g_frameHorizontal)
-        {
-            if (edge == 0) clip.bottom = r.top + depth;
-            else clip.top = r.bottom - depth;
-        }
-        else
-        {
-            if (edge == 0) clip.right = r.left + depth;
-            else clip.left = r.right - depth;
-        }
+        if (edge == 0) clip.bottom = r.top + depth;
+        else clip.top = r.bottom - depth;
         g_d2dRenderTarget->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         g_d2dRenderTarget->DrawRoundedRectangle(&shape, g_d2dBrush, stroke);
         g_d2dRenderTarget->PopAxisAlignedClip();
@@ -7032,9 +7153,23 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
 
     const bool usingFullscreenGpu = fullscreenBackdrop &&
         g_fsHwndRenderTarget && g_d2dRenderTarget == g_fsHwndRenderTarget;
+    // Bind only the invalid area when the scene is at rest, so less is copied.
+    RECT bindRect = clientRect;
+    RECT paintBox = {};
+    float sceneX = 1.0f, sceneY = 1.0f;
+    GetSceneScale(sceneX, sceneY);
+    if (!fullscreenBackdrop && !g_selectionExpansionActive &&
+        sceneX == 1.0f && sceneY == 1.0f && g_sceneOpacity >= 0.999f &&
+        GetClipBox(hdc, &paintBox) > NULLREGION)
+        IntersectRect(&bindRect, &paintBox, &clientRect);
+    const bool partialPaint = !EqualRect(&bindRect, &clientRect);
+    const D2D1::Matrix3x2F baseTransform = D2D1::Matrix3x2F::Translation(
+        static_cast<float>(-bindRect.left), static_cast<float>(-bindRect.top));
+    if (partialPaint)
+        ++g_frameStats.partial;
     bool d2dActive = d2dLoaded && (usingFullscreenGpu ||
         (!fullscreenBackdrop && g_d2dDCRenderTarget &&
-         SUCCEEDED(g_d2dDCRenderTarget->BindDC(hdc, &clientRect))));
+         SUCCEEDED(g_d2dDCRenderTarget->BindDC(hdc, &bindRect))));
 
     if (fullscreenBackdrop && !usingFullscreenGpu)
         return;
@@ -7043,7 +7178,7 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
     {
         g_d2dRenderTarget->BeginDraw();
         g_d2dRenderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        g_d2dRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        g_d2dRenderTarget->SetTransform(baseTransform);
         g_d2dRenderTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         if (fullscreenBackdrop)
             DrawFullscreenBackgroundD2D();
@@ -7634,8 +7769,15 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
     {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
+        const double paintStart = QpcNowMs();
         PaintSelectorScene(hwnd, hdc);
         EndPaint(hwnd, &ps);
+        const double paintMs = QpcNowMs() - paintStart;
+        ++g_frameStats.frames;
+        g_frameStats.totalMs += paintMs;
+        g_frameStats.maxMs = std::max(g_frameStats.maxMs, paintMs);
+        if (paintMs > 1000.0 / g_animationFps)
+            ++g_frameStats.slow;
         return 0;
     }
 
@@ -7988,6 +8130,16 @@ static void HideSelectorForSession()
     g_tabRepeatStarted = false;
     g_uiTabDown = false;
     g_backgroundSpotlightActive = false;
+    if (g_frameStats.frames > 0)
+    {
+        Wh_Log(L"[PERF] windows=%d layout=%s frames=%d partial=%d avg=%.2fms max=%.2fms slow=%d (budget %.2fms)",
+               static_cast<int>(g_groups.size()),
+               IsGridLayout() ? L"Grid" : L"Carousel",
+               g_frameStats.frames, g_frameStats.partial,
+               g_frameStats.totalMs / g_frameStats.frames, g_frameStats.maxMs,
+               g_frameStats.slow, 1000.0 / g_animationFps);
+        g_frameStats = FrameStats{};
+    }
     g_frameSlot = -1;
     g_frameAnimating = false;
     const bool wasFullscreen = IsFullscreenBackdropActive();
