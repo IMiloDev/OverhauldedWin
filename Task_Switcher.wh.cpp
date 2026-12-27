@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -1570,6 +1570,22 @@ static BOOL g_restoreTransitionPreviousValue = FALSE;
 static bool g_restoreTransitionOverrideActive = false;
 
 static HWND g_selector = nullptr;
+// Layered present path (normal mode): the scene is drawn into an offscreen
+// DIB (BindDC onto a memory DC, or GDI into the same DC) and presented with
+// UpdateLayeredWindow(ULW_ALPHA), so DWM composites the premultiplied
+// per-pixel-alpha surface straight on the GPU instead of the window-DC
+// copy. Fullscreen keeps its Hwnd render target; any layered failure turns
+// WS_EX_LAYERED off and falls back to the previous window-DC paint.
+static HDC g_layeredMemDc = nullptr;
+static HBITMAP g_layeredBitmap = nullptr;
+static HGDIOBJ g_layeredOldBitmap = nullptr;
+static void* g_layeredBits = nullptr;
+static int g_layeredWidth = 0;
+static int g_layeredHeight = 0;
+static HWND g_layeredHwnd = nullptr;
+static bool g_layeredFailed = false;
+static bool g_layeredLogged = false;
+static bool g_layeredStyleOn = false;
 static bool g_classesRegistered = false;
 static LONG g_uiSessionId = 0;
 static bool g_uiTabDown = false;
@@ -1635,6 +1651,13 @@ static bool g_cardExitShouldCloseTarget = false;
 static float g_cardExitDirection = 1.0f;
 static double g_cardExitStart = 0.0;
 static float g_cardExitProgress = 0.0f;
+// Grid card removal: fade in place, then the remaining cards slide smoothly
+// to their new cells (the layout transition) and the panel resizes with them.
+static bool g_cardExitGridFade = false;
+static bool g_panelTransitionActive = false;
+static double g_panelTransitionStart = 0.0;
+static int g_panelTransitionFromW = 0;
+static int g_panelTransitionFromH = 0;
 
 // DIRECT2D AND DIRECTWRITE
 
@@ -2119,6 +2142,7 @@ static CardSlotGeometry GetInterpolatedSlotGeometry(float virtualSlot)
         grid.cornerRadius = 14.0f * scale;
         grid.headerHeight = std::min(34.0f, cardHeight * 0.23f) * scale;
         grid.padding = 10.0f * scale;
+        ApplyLayoutTransitionToGeometry(virtualSlot, grid);
         return grid;
     }
 
@@ -2264,6 +2288,138 @@ static ID2D1RadialGradientBrush* EnsureBackgroundSpotlightBrush()
 
 static ID2D1RadialGradientBrush* EnsureCloseAccentBrush();
 static ID2D1RadialGradientBrush* EnsureBackgroundSpotlightBrush();
+static void ReleaseLayeredSurface()
+{
+    if (g_layeredMemDc && g_layeredOldBitmap)
+        SelectObject(g_layeredMemDc, g_layeredOldBitmap);
+    if (g_layeredBitmap)
+        DeleteObject(g_layeredBitmap);
+    if (g_layeredMemDc)
+        DeleteDC(g_layeredMemDc);
+    g_layeredMemDc = nullptr;
+    g_layeredBitmap = nullptr;
+    g_layeredOldBitmap = nullptr;
+    g_layeredBits = nullptr;
+    g_layeredWidth = 0;
+    g_layeredHeight = 0;
+    g_layeredHwnd = nullptr;
+}
+
+static void SetLayeredStyle(HWND hwnd, bool on)
+{
+    if (!hwnd || !IsWindow(hwnd) || g_layeredStyleOn == on)
+        return;
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (on)
+        exStyle |= WS_EX_LAYERED;
+    else
+        exStyle &= ~WS_EX_LAYERED;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+    // FRAMECHANGED makes the style change take effect immediately.
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                 SWP_NOACTIVATE);
+    g_layeredStyleOn = on;
+}
+
+static bool EnsureLayeredSurface(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || g_layeredFailed)
+        return false;
+    RECT rc = {};
+    if (!GetClientRect(hwnd, &rc))
+        return false;
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0)
+        return false;
+    if (g_layeredMemDc && g_layeredBitmap && g_layeredHwnd == hwnd &&
+        width == g_layeredWidth && height == g_layeredHeight)
+        return true;
+
+    ReleaseLayeredSurface();
+
+    auto fail = [](DWORD error) {
+        if (!g_layeredLogged)
+        {
+            Wh_Log(L"[Layered] offscreen surface failed (%lu); falling back to window DC paint",
+                   static_cast<unsigned long>(error));
+            g_layeredLogged = true;
+        }
+        g_layeredFailed = true;
+        return false;
+    };
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc)
+        return fail(GetLastError());
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc)
+    {
+        const DWORD error = GetLastError();
+        ReleaseDC(nullptr, screenDc);
+        return fail(error);
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; // top-down: row 0 is the top row
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screenDc, &info, DIB_RGB_COLORS,
+                                      &bits, nullptr, 0);
+    const DWORD error = GetLastError();
+    ReleaseDC(nullptr, screenDc);
+    if (!bitmap || !bits)
+    {
+        DeleteDC(memDc);
+        return fail(error ? error : ERROR_INVALID_PARAMETER);
+    }
+    g_layeredMemDc = memDc;
+    g_layeredBitmap = bitmap;
+    g_layeredBits = bits;
+    g_layeredOldBitmap = SelectObject(memDc, bitmap);
+    g_layeredWidth = width;
+    g_layeredHeight = height;
+    g_layeredHwnd = hwnd;
+    return true;
+}
+
+static bool PresentLayeredWindow(HWND hwnd)
+{
+    if (!g_layeredMemDc || !g_layeredBitmap ||
+        g_layeredWidth <= 0 || g_layeredHeight <= 0)
+        return false;
+    RECT windowRect = {};
+    if (!GetWindowRect(hwnd, &windowRect))
+        return false;
+    POINT dstPos = { windowRect.left, windowRect.top };
+    POINT srcPos = { 0, 0 };
+    SIZE size = { g_layeredWidth, g_layeredHeight };
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.BlendFlags = 0;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA; // per-pixel, premultiplied source
+    if (!UpdateLayeredWindow(hwnd, nullptr, &dstPos, &size, g_layeredMemDc,
+                             &srcPos, 0, &blend, ULW_ALPHA))
+    {
+        if (!g_layeredLogged)
+        {
+            Wh_Log(L"[Layered] UpdateLayeredWindow failed (%lu); falling back to window DC paint",
+                   static_cast<unsigned long>(GetLastError()));
+            g_layeredLogged = true;
+        }
+        g_layeredFailed = true;
+        ReleaseLayeredSurface();
+        SetLayeredStyle(hwnd, false);
+        return false;
+    }
+    return true;
+}
+
 static void PaintSelectorScene(HWND hwnd, HDC hdc);
 static void UpdateSelectorSurfaceTransform();
 static void ApplySelectorRoundedRegion(HWND hwnd);
@@ -3329,12 +3485,25 @@ static void UpdateSelectorLayoutForMonitor()
     if (g_selector && IsWindow(g_selector) && !IsFullscreenBackdropActive())
     {
         const RECT& work = monitorInfo.rcWork;
-        const int x = work.left +
-            ((work.right - work.left) - g_runtimeSelectorWidth) / 2;
-        const int y = work.top +
-            ((work.bottom - work.top) - g_runtimeSelectorHeight) / 2;
-        SetWindowPos(g_selector, HWND_TOPMOST, x, y,
-                     g_runtimeSelectorWidth, g_runtimeSelectorHeight,
+        int panelW = g_runtimeSelectorWidth;
+        int panelH = g_runtimeSelectorHeight;
+        if (g_panelTransitionActive && g_panelTransitionFromW > 0 &&
+            g_panelTransitionFromH > 0)
+        {
+            // Grid reflow: shrink/grow the panel alongside the card slide
+            // instead of snapping to the new size.
+            const float pt = EaseOutCubic(ElapsedFraction(
+                g_panelTransitionStart, AnimationDuration(kLayoutTransitionDurationMs)));
+            panelW = static_cast<int>(roundf(LerpFloat(
+                static_cast<float>(g_panelTransitionFromW),
+                static_cast<float>(g_runtimeSelectorWidth), pt)));
+            panelH = static_cast<int>(roundf(LerpFloat(
+                static_cast<float>(g_panelTransitionFromH),
+                static_cast<float>(g_runtimeSelectorHeight), pt)));
+        }
+        const int x = work.left + ((work.right - work.left) - panelW) / 2;
+        const int y = work.top + ((work.bottom - work.top) - panelH) / 2;
+        SetWindowPos(g_selector, HWND_TOPMOST, x, y, panelW, panelH,
                      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
     }
     else if (IsGridLayout() && IsFullscreenBackdropActive())
@@ -3556,6 +3725,7 @@ static HICON GetApplicationIcon(HWND hwnd, const std::wstring& processPath, bool
 
     return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 }
+
 
 static const IID kIidD2D1Factory1 = {
     0xbb12d362, 0xdaee, 0x4b9a, { 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f }
@@ -4694,7 +4864,7 @@ static RECT GetSlotCardRect(int slot)
     const float visualScale = GetSlotVisualScale(slot);
     if (fabsf(visualScale - 1.0f) > 0.0001f)
         rc = ScaleRectAroundCenter(rc, visualScale);
-    if (g_cardExitActive && slot == g_cardExitSlot)
+    if (g_cardExitActive && slot == g_cardExitSlot && !g_cardExitGridFade)
     {
         int offset = static_cast<int>(roundf(GetCardExitOffsetY()));
         rc.top += offset;
@@ -4736,7 +4906,7 @@ static RECT GetSlotHeaderRect(int slot)
         }
         header = ScaleRectAroundPoint(header, visualScale, pivotX, pivotY);
     }
-    if (g_cardExitActive && slot == g_cardExitSlot)
+    if (g_cardExitActive && slot == g_cardExitSlot && !g_cardExitGridFade)
     {
         int offset = static_cast<int>(roundf(GetCardExitOffsetY()));
         header.top += offset;
@@ -4828,7 +4998,7 @@ static RECT GetSlotPreviewRect(int slot)
     {
         preview = ScaleRectAroundCenter(preview, GetSlotVisualScale(slot));
     }
-    if (g_cardExitActive && slot == g_cardExitSlot)
+    if (g_cardExitActive && slot == g_cardExitSlot && !g_cardExitGridFade)
     {
         int offset = static_cast<int>(roundf(GetCardExitOffsetY()));
         preview.top += offset;
@@ -4995,11 +5165,16 @@ static std::vector<LayoutSnapshotEntry> CaptureVisibleLayout()
     std::vector<LayoutSnapshotEntry> snapshot;
     if (g_animActive || g_staticSelectionAnimating)
         return snapshot;
+    // In Grid the exiting card fades in place, so its cell belongs to the
+    // snapshot the remaining cards slide away from.
+    const bool includeExit = IsGridLayout() && g_cardExitGridFade && g_cardExitActive;
 
     for (int slot = 0; slot < GetCarouselSlotCount(); ++slot)
     {
         const int groupIndex = ResolveGroupIndex(slot);
         if (groupIndex < 0 || groupIndex >= static_cast<int>(g_groups.size()))
+            continue;
+        if (!includeExit && g_cardExitActive && slot == g_cardExitSlot)
             continue;
 
         CardSlotGeometry geometry = GetInterpolatedSlotGeometry(static_cast<float>(slot));
@@ -5118,6 +5293,12 @@ static void StartCardExitForSlot(int slot, HWND target, bool closeTarget)
     g_cardExitStart = FrameClockNow();
     g_cardExitProgress = 0.0f;
     g_cardExitDirection = (static_cast<ULONGLONG>(g_cardExitStart) & 1ULL) ? 1.0f : -1.0f;
+    g_cardExitGridFade = IsGridLayout();
+    if (g_cardExitGridFade)
+    {
+        g_panelTransitionFromW = g_runtimeSelectorWidth;
+        g_panelTransitionFromH = g_runtimeSelectorHeight;
+    }
     g_selectorAnimation = SelectorAnimationState::CardExit;
     g_selectorAnimationStart = g_cardExitStart;
     ApplyScenePresence(1.0f);
@@ -5855,6 +6036,10 @@ static void StopCarouselAnimation()
     g_cardExitTarget = nullptr;
     g_cardExitIdentity = {};
     g_cardExitShouldCloseTarget = false;
+    g_cardExitGridFade = false;
+    g_panelTransitionActive = false;
+    g_panelTransitionFromW = 0;
+    g_panelTransitionFromH = 0;
     g_layoutTransitions.clear();
     g_layoutTransitionActive = false;
 }
@@ -5871,6 +6056,10 @@ static void StartSelectorClose(HWND target)
     g_cardExitTarget = nullptr;
     g_cardExitIdentity = {};
     g_cardExitShouldCloseTarget = false;
+    g_cardExitGridFade = false;
+    g_panelTransitionActive = false;
+    g_panelTransitionFromW = 0;
+    g_panelTransitionFromH = 0;
     g_pendingActivationTarget = target;
     g_closeStartPresence = g_scenePresence;
     g_selectorAnimation = SelectorAnimationState::Closing;
@@ -6003,6 +6192,8 @@ static float GetCardExitProgress()
 static float GetCardExitOpacity()
 {
     float t = GetCardExitProgress();
+    if (IsGridLayout() && g_cardExitGridFade)
+        return 1.0f - EaseSmooth(t); // gradual fade in place, no flight
     float fadeT = std::min(1.0f, t / 0.72f);
     float eased = fadeT * fadeT * (3.0f - 2.0f * fadeT);
     return 1.0f - eased;
@@ -6287,6 +6478,15 @@ static void UpdateSelectorMotion()
             g_layoutTransitionActive = false;
         }
     }
+    if (g_panelTransitionActive &&
+        ElapsedFraction(g_panelTransitionStart,
+                        AnimationDuration(kLayoutTransitionDurationMs)) >= 1.0f)
+    {
+        g_panelTransitionActive = false;
+        g_panelTransitionFromW = 0;
+        g_panelTransitionFromH = 0;
+        UpdateSelectorLayoutForMonitor(); // settle at the exact new size
+    }
     if (g_selectorAnimation == SelectorAnimationState::Open && !g_animActive &&
         !g_layoutTransitionActive)
         return;
@@ -6328,7 +6528,14 @@ static void UpdateSelectorMotion()
                     break;
                 }
             }
-            const std::vector<LayoutSnapshotEntry> layoutSnapshot = CaptureVisibleLayout();
+            // Grid: capture the layout (including the faded card's cell)
+            // before the list changes, so the rest can slide from there.
+            const std::vector<LayoutSnapshotEntry> layoutSnapshot =
+                CaptureVisibleLayout();
+            const bool wasGridFade = IsGridLayout() && g_cardExitGridFade;
+            const int panelOldW = g_panelTransitionFromW;
+            const int panelOldH = g_panelTransitionFromH;
+            g_cardExitGridFade = false;
             RefreshWindowList();
             UpdateSelectorLayoutForMonitor();
             if (g_groups.empty())
@@ -6343,6 +6550,15 @@ static void UpdateSelectorMotion()
             g_hoveredSlot = -1;
             g_hoveredCloseButton = false;
             StartLayoutTransition(layoutSnapshot);
+            if (wasGridFade && panelOldW > 0 && panelOldH > 0 &&
+                (panelOldW != g_runtimeSelectorWidth || panelOldH != g_runtimeSelectorHeight))
+            {
+                // Animate the panel resize alongside the card slide.
+                g_panelTransitionFromW = panelOldW;
+                g_panelTransitionFromH = panelOldH;
+                g_panelTransitionActive = true;
+                g_panelTransitionStart = FrameClockNow();
+            }
             UpdateSelectorControls();
             return;
         }
@@ -6822,6 +7038,11 @@ static void PaintSlotHeaderD2D(int slot, int groupIndex, bool selected, float di
 
 static void PaintSelectionFrameD2D()
 {
+    // While a Grid card fades out and the rest slide into place, the frame
+    // would hover over the gap; hide it until the reflow settles.
+    if (IsGridLayout() && ((g_cardExitActive && g_cardExitGridFade) ||
+        g_layoutTransitionActive || g_panelTransitionActive))
+        return;
     const int slot = g_selected;
     if (slot < 0 || slot >= GetCarouselSlotCount())
         return;
@@ -7194,8 +7415,31 @@ static void PaintSelectorScene(HWND hwnd, HDC hdc)
             return;
         }
         fullscreenPaintFailureLogged = false;
+        // The fullscreen Hwnd render target owns the window surface, so the
+        // layered style must be off while it presents.
+        SetLayeredStyle(hwnd, false);
         PaintSelectorSceneImpl(hwnd, hdc);
         return;
+    }
+
+    // Preferred (normal mode): draw into the offscreen layered surface and
+    // present it with UpdateLayeredWindow, so DWM composites the
+    // premultiplied per-pixel-alpha bitmap on the GPU. The DC render target
+    // binds to the memory DC exactly as it bound to the window DC, and the
+    // GDI fallback draws into the same DC. Any failure removes
+    // WS_EX_LAYERED and falls through to the previous window-DC paint.
+    if (!g_layeredFailed && EnsureLayeredSurface(hwnd))
+    {
+        SetLayeredStyle(hwnd, true);
+        if (g_layeredBits)
+            memset(g_layeredBits, 0,
+                   static_cast<size_t>(g_layeredWidth) *
+                   static_cast<size_t>(g_layeredHeight) * 4u);
+        if (g_d2dDCRenderTarget)
+            SetActiveD2DTarget(g_d2dDCRenderTarget);
+        PaintSelectorSceneImpl(hwnd, g_layeredMemDc);
+        if (PresentLayeredWindow(hwnd))
+            return;
     }
 
     if (g_d2dDCRenderTarget)
@@ -7223,7 +7467,12 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
     RECT paintBox = {};
     float sceneX = 1.0f, sceneY = 1.0f;
     GetSceneScale(sceneX, sceneY);
-    if (!fullscreenBackdrop && !g_selectionExpansionActive &&
+    // Painting into the offscreen layered surface always covers the whole
+    // client: a clipped BindDC there would leave the rest transparent-black
+    // in the presented bitmap. The partial bind stays for the window DC.
+    const bool paintingLayered = !fullscreenBackdrop && hdc &&
+        g_layeredMemDc && hdc == g_layeredMemDc;
+    if (!fullscreenBackdrop && !paintingLayered && !g_selectionExpansionActive &&
         sceneX == 1.0f && sceneY == 1.0f && g_sceneOpacity >= 0.999f &&
         GetClipBox(hdc, &paintBox) > NULLREGION)
         IntersectRect(&bindRect, &paintBox, &clientRect);
@@ -7926,6 +8175,8 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
         UnregisterAllThumbnails();
         if (g_selector == hwnd)
             g_selector = nullptr;
+        ReleaseLayeredSurface();
+        g_layeredStyleOn = false;
         return 0;
     }
 
@@ -8035,7 +8286,7 @@ static bool InitializePersistentSelector()
         return false;
 
     HWND selector = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         kWindowClassName, L"",
         WS_POPUP,
         0, 0, 1, 1,
@@ -8048,6 +8299,7 @@ static bool InitializePersistentSelector()
     }
 
     g_selector = selector;
+    g_layeredStyleOn = true;
     RemoveNativeSelectorFrame(g_selector);
     ApplySelectorVisuals(g_selector);
 
@@ -8255,6 +8507,10 @@ static void HideSelectorForSession()
     g_cardExitTarget = nullptr;
     g_cardExitIdentity = {};
     g_cardExitShouldCloseTarget = false;
+    g_cardExitGridFade = false;
+    g_panelTransitionActive = false;
+    g_panelTransitionFromW = 0;
+    g_panelTransitionFromH = 0;
     g_selectionExpansionActive = false;
     g_selectionExpansionFinishPending = false;
     g_selectionActivationRequested = false;
