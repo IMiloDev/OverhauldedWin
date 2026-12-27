@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -857,6 +857,15 @@ static float g_closeStartPresence = 1.0f;
 static float g_carouselSpread = 1.0f;
 static float g_cardSnapScale = 1.0f;
 static int g_staticPreviousSelected = -1;
+// Grid selection frame (stretches from card to card).
+static int g_frameSlot = -1;          // slot the frame is heading to
+static bool g_frameAnimating = false;
+static double g_frameStartMs = 0.0;
+static D2D1_RECT_F g_frameFrom = {};
+static D2D1_RECT_F g_frameDrawn = {}; // last rect on screen
+static float g_frameStartSides = 1.0f;
+static float g_frameSides = 1.0f;     // 0 = only the travelling edges, 1 = closed
+static bool g_frameHorizontal = true;
 static double g_staticSelectionStartTime = 0.0;
 static bool g_staticSelectionAnimating = false;
 static float g_staticScaleFrom[3] = { 1.0f, 1.0f, 1.0f };
@@ -1706,7 +1715,7 @@ static GridMetrics ComputeGridMetrics()
         std::min(static_cast<int>(g_groups.size()), kMaxGridCards));
     int columns = g_gridColumns;
     if (columns <= 0)
-        columns = count <= 4 ? 2 : count <= 9 ? 3 : 4;
+        columns = count <= 9 ? std::min(count, 3) : 4;
     m.columns = std::max(1, std::min(columns, count));
     m.rows = (count + m.columns - 1) / m.columns;
 
@@ -6392,6 +6401,7 @@ static void RequestFrame()
 static bool SceneIsAnimating()
 {
     return g_animActive || g_staticSelectionAnimating || g_layoutTransitionActive ||
+           g_frameAnimating ||
            g_selectorAnimation == SelectorAnimationState::Opening ||
            g_selectorAnimation == SelectorAnimationState::SelectionChange ||
            g_selectorAnimation == SelectorAnimationState::CardExit ||
@@ -6617,6 +6627,112 @@ static void PaintSlotHeaderD2D(int slot, int groupIndex, bool selected, float di
         g_d2dBrush->SetColor(textColor);
         g_d2dRenderTarget->DrawText(text.c_str(), static_cast<UINT32>(text.length()),
                                       format, &textRectD2D, g_d2dBrush);
+    }
+}
+
+static void PaintSelectionFrameD2D()
+{
+    const int slot = g_selected;
+    if (slot < 0 || slot >= GetCarouselSlotCount())
+        return;
+
+    const RECT card = GetSlotCardRect(slot);
+    const float margin = static_cast<float>(ScaleLayoutPx(5.0f));
+    const float radius = static_cast<float>(g_cardStyle.selectedCornerRadius) *
+                         g_uiScale.value + margin;
+    const D2D1_RECT_F target = D2D1::RectF(
+        card.left - margin, card.top - margin,
+        card.right + margin, card.bottom + margin);
+
+    if (slot != g_frameSlot)
+    {
+        if (g_frameSlot >= 0)
+        {
+            // Start from what is on screen, so quick Tab presses don't jump.
+            g_frameFrom = g_frameDrawn;
+            g_frameStartSides = g_frameSides;
+            g_frameHorizontal = fabsf(target.left - g_frameFrom.left) >=
+                                fabsf(target.top - g_frameFrom.top);
+            g_frameStartMs = FrameClockNow();
+            g_frameAnimating = true;
+        }
+        g_frameSlot = slot;
+    }
+
+    D2D1_RECT_F r = target;
+    float sides = 1.0f;
+    if (g_frameAnimating)
+    {
+        const float p = ElapsedFraction(g_frameStartMs, AnimationDuration(280.0f));
+        // The front edge leaves first and the back edge catches up: the stretch.
+        const float lead = EaseOutCubic(Clamp01(p / 0.60f));
+        const float trail = EaseSmooth(Clamp01((p - 0.20f) / 0.60f));
+        const float cross = EaseSmooth(Clamp01(p / 0.80f));
+        const D2D1_RECT_F& from = g_frameFrom;
+        if (g_frameHorizontal)
+        {
+            const bool forward = target.left >= from.left;
+            r.left = LerpFloat(from.left, target.left, forward ? trail : lead);
+            r.right = LerpFloat(from.right, target.right, forward ? lead : trail);
+            r.top = LerpFloat(from.top, target.top, cross);
+            r.bottom = LerpFloat(from.bottom, target.bottom, cross);
+        }
+        else
+        {
+            const bool forward = target.top >= from.top;
+            r.top = LerpFloat(from.top, target.top, forward ? trail : lead);
+            r.bottom = LerpFloat(from.bottom, target.bottom, forward ? lead : trail);
+            r.left = LerpFloat(from.left, target.left, cross);
+            r.right = LerpFloat(from.right, target.right, cross);
+        }
+        // Old sides retract, then new ones grow out of the two moved edges.
+        sides = p < 0.65f
+            ? g_frameStartSides * (1.0f - Clamp01(p / 0.20f))
+            : EaseOutCubic(Clamp01((p - 0.65f) / 0.35f));
+        if (p >= 1.0f)
+        {
+            g_frameAnimating = false;
+            sides = 1.0f;
+            r = target;
+        }
+        else
+        {
+            RequestFrame();
+        }
+    }
+    g_frameDrawn = r;
+    g_frameSides = sides;
+
+    g_d2dBrush->SetColor(D2D1::ColorF(0.38f, 0.66f, 0.90f, 0.95f));
+    const float stroke = DpiPx(2.0f);
+    const D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(r, radius, radius);
+    if (sides >= 1.0f)
+    {
+        g_d2dRenderTarget->DrawRoundedRectangle(&shape, g_d2dBrush, stroke);
+        return;
+    }
+
+    // Open frame: clip the outline to two bands, one per travelling edge.
+    const float length = g_frameHorizontal ? r.bottom - r.top : r.right - r.left;
+    const float corner = std::min(radius, length * 0.5f);
+    const float depth = corner + (length * 0.5f - corner) * sides;
+    for (int edge = 0; edge < 2; ++edge)
+    {
+        D2D1_RECT_F clip = D2D1::RectF(r.left - stroke, r.top - stroke,
+                                       r.right + stroke, r.bottom + stroke);
+        if (g_frameHorizontal)
+        {
+            if (edge == 0) clip.bottom = r.top + depth;
+            else clip.top = r.bottom - depth;
+        }
+        else
+        {
+            if (edge == 0) clip.right = r.left + depth;
+            else clip.left = r.right - depth;
+        }
+        g_d2dRenderTarget->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        g_d2dRenderTarget->DrawRoundedRectangle(&shape, g_d2dBrush, stroke);
+        g_d2dRenderTarget->PopAxisAlignedClip();
     }
 }
 
@@ -7096,17 +7212,6 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
 
             PaintSlotHeaderD2D(slot, index, selected, distFromCenter);
 
-            if (IsGridLayout() && selected)
-            {
-                const float margin = static_cast<float>(ScaleLayoutPx(5.0f));
-                const D2D1_ROUNDED_RECT frame = D2D1::RoundedRect(
-                    D2D1::RectF(cardRect.left - margin, cardRect.top - margin,
-                                cardRect.right + margin, cardRect.bottom + margin),
-                    radius + margin, radius + margin);
-                g_d2dBrush->SetColor(D2D1::ColorF(0.38f, 0.66f, 0.90f, 0.95f));
-                g_d2dRenderTarget->DrawRoundedRectangle(&frame, g_d2dBrush, DpiPx(2.0f));
-            }
-
             if (g_hoveredSlot == slot)
             {
                 const float hoverOffset = DpiPx(3.0f);
@@ -7192,6 +7297,8 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
             }
         }
 
+        if (IsGridLayout())
+            PaintSelectionFrameD2D();
         PaintCounterD2D();
         if (sceneOpacityLayer)
         {
@@ -7392,7 +7499,7 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
             {
                 const int count = GetCarouselSlotCount();
                 int columns = g_gridColumns;
-                if (columns <= 0) columns = count <= 4 ? 2 : count <= 9 ? 3 : 4;
+                if (columns <= 0) columns = count <= 9 ? std::min(count, 3) : 4;
                 StartSlide(-std::max(1, columns));
             }
             return 0;
@@ -7401,7 +7508,7 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
             {
                 const int count = GetCarouselSlotCount();
                 int columns = g_gridColumns;
-                if (columns <= 0) columns = count <= 4 ? 2 : count <= 9 ? 3 : 4;
+                if (columns <= 0) columns = count <= 9 ? std::min(count, 3) : 4;
                 StartSlide(std::max(1, columns));
             }
             return 0;
@@ -7852,6 +7959,8 @@ static void HideSelectorForSession()
     g_tabRepeatStarted = false;
     g_uiTabDown = false;
     g_backgroundSpotlightActive = false;
+    g_frameSlot = -1;
+    g_frameAnimating = false;
     const bool wasFullscreen = IsFullscreenBackdropActive();
     RECT restoreRect = {};
     if (wasFullscreen)
