@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -869,6 +869,12 @@ static D2D1_RECT_F g_frameFrom = {};
 static D2D1_RECT_F g_frameDrawn = {}; // last rect on screen
 static float g_frameStartSides = 1.0f;
 static float g_frameSides = 1.0f;     // 0 = only the travelling edges, 1 = closed
+// Compact Grid travel (up to 3 windows, single row): the frame retracts its
+// sides, stretches its top/bottom edges to the next card (leading edge first,
+// trailing edge after) and grows the sides again on arrival, instead of
+// closing, teleporting and reopening.
+static bool g_frameTravel = false;
+static float g_frameTravelSign = 1.0f; // +1 towards the right, -1 towards the left
 static POINT g_hoverMousePt = {};     // hover selects only if the mouse moved
 // Paint timing, logged when the selector closes.
 struct FrameStats
@@ -1774,6 +1780,24 @@ static GridMetrics ComputeGridMetrics()
 static bool IsCompactAutomaticMode()
 {
     return IsGridLayout() || (g_groups.size() >= 2 && g_groups.size() <= 3);
+}
+
+// Holding Tab repeats through the windows. Pace the repeat by the selection
+// animation that is actually running, so each step finishes before the next
+// one starts instead of interrupting it mid-flight.
+static UINT TabRepeatIntervalMs()
+{
+    float duration = 0.0f;
+    if (IsGridLayout())
+        duration = AnimationDuration(280.0f); // selection frame travel
+    else if (IsCompactAutomaticMode())
+        duration = kStaticSelectionDurationMs; // compact card scale
+    else
+        duration = CardNavigationDuration(); // carousel slide
+    // A small breath between steps; never slower than the old 125 ms floor
+    // for fast settings, never faster than ~3 steps per second.
+    const float interval = std::max(125.0f, std::min(320.0f, duration * 1.12f));
+    return static_cast<UINT>(interval);
 }
 
 static int GetCarouselCenterSlot()
@@ -6819,6 +6843,15 @@ static void PaintSelectionFrameD2D()
             g_frameStartSides = g_frameSides;
             g_frameStartMs = FrameClockNow();
             g_frameAnimating = true;
+            // Compact Grid (single row of up to 3 cards, or 4 cards with
+            // the 4-column option active): travel the frame to the
+            // neighbouring card instead of closing and reopening.
+            const int slotCount = GetCarouselSlotCount();
+            const int delta = slot - g_frameSlot;
+            const bool fourColumns = slotCount == 4 && g_gridColumns == 4;
+            g_frameTravel = (slotCount >= 2 && slotCount <= 3 || fourColumns) &&
+                (delta == 1 || delta == -1);
+            g_frameTravelSign = delta < 0 ? -1.0f : 1.0f;
         }
         g_frameSlot = slot;
     }
@@ -6829,25 +6862,57 @@ static void PaintSelectionFrameD2D()
     if (g_frameAnimating)
     {
         const float p = ElapsedFraction(g_frameStartMs, AnimationDuration(280.0f));
-        // First half closes at the old card, second half opens at the new one.
-        const bool leaving = p < 0.45f;
-        const float q = Clamp01((p - 0.45f) / 0.55f);
-        r = leaving ? g_frameFrom : target;
-        const float width = leaving
-            ? 1.0f - 0.8f * EaseInCubic(Clamp01(p / 0.45f))
-            : 0.2f + 0.8f * EaseOutCubic(Clamp01(q / 0.65f));
-        const float centerX = (r.left + r.right) * 0.5f;
-        const float half = (r.right - r.left) * 0.5f * width;
-        r.left = centerX - half;
-        r.right = centerX + half;
-        alpha = leaving ? 1.0f - Clamp01(p / 0.45f) : Clamp01(q / 0.4f);
-        // Old sides retract, then new ones grow out of the top and bottom edges.
-        sides = p < 0.65f
-            ? g_frameStartSides * (1.0f - Clamp01(p / 0.20f))
-            : EaseOutCubic(Clamp01((p - 0.65f) / 0.35f));
+        if (g_frameTravel)
+        {
+            // 1) Sides retract towards the top/bottom edges.
+            // 2) Top/bottom edges stretch to the next card: the leading edge
+            //    arrives first, the trailing edge catches up after.
+            // 3) Sides grow back out of the top/bottom edges on arrival.
+            const float retract = Clamp01(p / 0.22f);
+            const float stretch = Clamp01((p - 0.14f) / 0.56f);
+            const float grow = Clamp01((p - 0.68f) / 0.32f);
+            const float lead = EaseOutCubic(stretch);
+            const float trail = EaseOutCubic(
+                Clamp01((stretch - 0.28f) / 0.72f));
+            if (g_frameTravelSign > 0.0f)
+            {
+                r.left = LerpFloat(g_frameFrom.left, target.left, trail);
+                r.right = LerpFloat(g_frameFrom.right, target.right, lead);
+            }
+            else
+            {
+                r.right = LerpFloat(g_frameFrom.right, target.right, trail);
+                r.left = LerpFloat(g_frameFrom.left, target.left, lead);
+            }
+            r.top = LerpFloat(g_frameFrom.top, target.top, lead);
+            r.bottom = LerpFloat(g_frameFrom.bottom, target.bottom, lead);
+            sides = p < 0.68f
+                ? g_frameStartSides * (1.0f - retract)
+                : EaseOutCubic(grow);
+        }
+        else
+        {
+            // First half closes at the old card, second half opens at the new one.
+            const bool leaving = p < 0.45f;
+            const float q = Clamp01((p - 0.45f) / 0.55f);
+            r = leaving ? g_frameFrom : target;
+            const float width = leaving
+                ? 1.0f - 0.8f * EaseInCubic(Clamp01(p / 0.45f))
+                : 0.2f + 0.8f * EaseOutCubic(Clamp01(q / 0.65f));
+            const float centerX = (r.left + r.right) * 0.5f;
+            const float half = (r.right - r.left) * 0.5f * width;
+            r.left = centerX - half;
+            r.right = centerX + half;
+            alpha = leaving ? 1.0f - Clamp01(p / 0.45f) : Clamp01(q / 0.4f);
+            // Old sides retract, then new ones grow out of the top and bottom edges.
+            sides = p < 0.65f
+                ? g_frameStartSides * (1.0f - Clamp01(p / 0.20f))
+                : EaseOutCubic(Clamp01((p - 0.65f) / 0.35f));
+        }
         if (p >= 1.0f)
         {
             g_frameAnimating = false;
+            g_frameTravel = false;
             sides = 1.0f;
             r = target;
             alpha = 1.0f;
@@ -7724,7 +7789,7 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
                 g_tabRepeatStarted = true;
             if (shiftDown) SelectPrevious();
             else SelectNext();
-            SetTimer(hwnd, kTabRepeatTimerId, kTabRepeatIntervalMs, nullptr);
+            SetTimer(hwnd, kTabRepeatTimerId, TabRepeatIntervalMs(), nullptr);
             return 0;
         }
 
@@ -8142,6 +8207,7 @@ static void HideSelectorForSession()
     }
     g_frameSlot = -1;
     g_frameAnimating = false;
+    g_frameTravel = false;
     const bool wasFullscreen = IsFullscreenBackdropActive();
     RECT restoreRect = {};
     if (wasFullscreen)
