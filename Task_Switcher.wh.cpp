@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -604,8 +604,8 @@ static const UINT_PTR kActivityTimerId = 77;
 static const UINT_PTR kTabRepeatTimerId = 89;
 static const UINT_PTR kSelectorMotionTimerId = 90;
 static const UINT_PTR kWindowListRefreshTimerId = 92;
-static const float kNavigationDuration = 150.0f;
-static const float kBouncyNavigationDuration = 180.0f;
+static const float kNavigationDuration = 170.0f;
+static const float kBouncyNavigationDuration = 200.0f;
 static const int kDefaultAnimationFps = 120;
 enum class AnimationStyle { Linear, Bouncy, Rct, Cinematic };
 static AnimationStyle g_animationStyle = AnimationStyle::Linear;
@@ -619,6 +619,14 @@ static int g_animationFps = kDefaultAnimationFps;
 // (e.g. an HD video on older hardware) yields steady frames instead of
 // judder; it recovers upward once frames fit the budget again.
 static int g_effectiveFps = kDefaultAnimationFps;
+// The adaptive pump never serves below 60 fps (or below the configured
+// target when that is lower): on old hardware a steady 60 is the goal,
+// not a slide to 40 with uneven frames.
+static const int kMinEffectiveFps = 60;
+// Set while paints overrun even a 60 fps budget; painters then shed
+// optional work (gradient surfaces, layered shadows) until paints recover.
+static bool g_perfDegraded = false;
+static double g_perfDegradedUntilMs = 0.0;
 static double g_paintCostEmaMs = 2.0; // typical paint cost, learned per frame
 static double g_frameWorkEmaMs = 3.0; // typical total RunFrame cost (motion+thumbs+paint)
 static int g_overBudgetStreak = 0;
@@ -627,6 +635,7 @@ static int g_underBudgetStreak = 0;
 static int GetCarouselCenterSlot();
 static int GetCarouselSlotCount();
 static void RequestFrame();
+static bool PerfDegraded();
 static int GetSelectorCornerRadiusPx(int width, int height);
 static float AnimationDuration(float baseMs)
 {
@@ -1648,6 +1657,12 @@ static ThumbnailSlot g_thumbnailSlots[kMaxCarouselSlots] = {};
 // owns the selector HWND the thumbnails are registered against.
 static int g_thumbnailRegisterBudget = 0;
 static int g_thumbnailSlotCursor = 0;
+// Last time DWM thumbnail properties were pushed; during a Carousel slide
+// destinations change every frame, so pushes are throttled to the display
+// refresh (see UpdateThumbnailSlots) instead of every 120 fps frame.
+static double g_lastThumbnailPropsMs = 0.0;
+static double g_cachedRefreshPeriodMs = 16.666;
+static double g_refreshPeriodNextCheckMs = 0.0;
 static HMODULE g_dwmApi = nullptr;
 static DwmRegisterThumbnailFn g_dwmRegisterThumbnail = nullptr;
 static DwmUnregisterThumbnailFn g_dwmUnregisterThumbnail = nullptr;
@@ -1740,7 +1755,7 @@ struct ShadowMask
     float width = 0.0f, height = 0.0f, radius = 0.0f;
     ID2D1GeometryGroup* geometry = nullptr;
 };
-static ShadowMask g_shadowMasks[4];
+static ShadowMask g_shadowMasks[16];
 static int g_shadowMaskNext = 0;
 // Grid shadows are rendered once per card size and then copied.
 struct ShadowBitmap
@@ -1748,7 +1763,7 @@ struct ShadowBitmap
     float width = 0.0f, height = 0.0f, radius = 0.0f;
     ID2D1Bitmap* bitmap = nullptr;
 };
-static ShadowBitmap g_shadowBitmaps[4];
+static ShadowBitmap g_shadowBitmaps[16];
 static int g_shadowBitmapNext = 0;
 static ID2D1RoundedRectangleGeometry* g_cardMaskGeometry = nullptr;
 static D2D1_ROUNDED_RECT g_cardMaskKey = {};
@@ -1874,8 +1889,10 @@ static int GetCarouselSlotCount()
     const int count = static_cast<int>(g_groups.size());
     if (IsGridLayout())
         return std::min(count, kMaxGridCards);
-    if (count >= kCarouselMaxCards)
-        return kCarouselMaxCards;
+    // Carousel always shows a 5-card window (centre, +-1, +-2) regardless
+    // of how many windows exist. Showing 7 at once squeezed every preview
+    // together (overlapping cards, touching thumbnails); windows beyond
+    // the visible five simply slide in as the selection moves.
     return count >= 4 ? 5 : count;
 }
 static int GetSelectedSlot()
@@ -1932,6 +1949,7 @@ static void SelectPrevious();
 static void StopCarouselAnimation();
 static void UpdateSelectorControls();
 static void UpdateThumbnailSlots();
+static bool QueryVBlank(double& vblankMs, double& periodMs);
 static void RequestFrame();
 static void InvalidateSelectorForFrame();
 static void ArmFramePump();
@@ -1981,9 +1999,9 @@ static CardSlotGeometry GetCanonicalSlotKeyframe(int slot)
     }
     else if (slot == 1)
     {
-        g.left = 45.0f;
+        g.left = 50.0f;
         g.top = 160.0f;
-        g.right = 155.0f;
+        g.right = 150.0f;
         g.bottom = 280.0f;
         g.cornerRadius = 12.0f;
         g.headerHeight = 24.0f;
@@ -1993,7 +2011,7 @@ static CardSlotGeometry GetCanonicalSlotKeyframe(int slot)
     {
         g.left = 165.0f;
         g.top = 125.0f;
-        g.right = 405.0f;
+        g.right = 400.0f;
         g.bottom = 315.0f;
         g.cornerRadius = 12.0f;
         g.headerHeight = 28.0f;
@@ -2001,9 +2019,9 @@ static CardSlotGeometry GetCanonicalSlotKeyframe(int slot)
     }
     else if (slot == 3)
     {
-        g.left = 390.0f;
+        g.left = 410.0f;
         g.top = 55.0f;
-        g.right = 830.0f;
+        g.right = 810.0f;
         g.bottom = 355.0f;
         g.cornerRadius = 14.0f;
         g.headerHeight = 34.0f;
@@ -2011,7 +2029,7 @@ static CardSlotGeometry GetCanonicalSlotKeyframe(int slot)
     }
     else if (slot == 4)
     {
-        g.left = 815.0f;
+        g.left = 820.0f;
         g.top = 125.0f;
         g.right = 1055.0f;
         g.bottom = 315.0f;
@@ -2021,9 +2039,9 @@ static CardSlotGeometry GetCanonicalSlotKeyframe(int slot)
     }
     else if (slot == 5)
     {
-        g.left = 1065.0f;
+        g.left = 1070.0f;
         g.top = 160.0f;
-        g.right = 1175.0f;
+        g.right = 1170.0f;
         g.bottom = 280.0f;
         g.cornerRadius = 12.0f;
         g.headerHeight = 24.0f;
@@ -2133,11 +2151,7 @@ static CardSlotGeometry GetSlotKeyframe(int slot)
 {
     CardSlotGeometry g = {};
     const int carouselSlots = GetCarouselSlotCount();
-    if (carouselSlots == kCarouselMaxCards)
-    {
-        g = GetCanonicalSlotKeyframe(slot);
-    }
-    else if (carouselSlots == 5)
+    if (carouselSlots == 5)
     {
         g = GetFiveCardSlotKeyframe(slot);
     }
@@ -5038,6 +5052,45 @@ static RECT GetSlotPreviewRect(int slot)
     {
         preview = ScaleRectAroundCenter(preview, GetSlotVisualScale(slot));
     }
+    if (!IsGridLayout() && !IsCompactAutomaticMode())
+    {
+        // With 7 slots the centre preview sits only ~2 px from its
+        // neighbours, and the centre card's visual/snap scale pushes it
+        // into them: the DWM thumbnails then overlap the adjacent cards.
+        // Clamp every preview to its own band between the neighbouring
+        // previews (evaluated at the same animation phase, centre scale
+        // included) so a thumbnail can never spill into the next card.
+        const float virtualSlot = static_cast<float>(slot) + g_animOffset;
+        auto neighborPreview = [&](int neighborSlot, RECT& out) {
+            CardSlotGeometry ng = GetInterpolatedSlotGeometry(
+                virtualSlot + static_cast<float>(neighborSlot - slot));
+            const int npad = static_cast<int>(roundf(ng.padding));
+            const float ndist = GetSlotSelectionDistance(neighborSlot);
+            const int ngap = ScaleLayoutPx(static_cast<float>(
+                ndist < 0.5f ? 8 : (ndist < 1.5f ? 6 : 4)));
+            out.left = static_cast<int>(roundf(ng.left)) + npad;
+            out.right = static_cast<int>(roundf(ng.right)) - npad;
+            out.top = static_cast<int>(roundf(ng.top)) + npad +
+                      static_cast<int>(roundf(ng.headerHeight)) + ngap;
+            out.bottom = static_cast<int>(roundf(ng.bottom)) - npad;
+            if (neighborSlot == GetCarouselCenterSlot())
+                out = ScaleRectAroundCenter(out, GetSlotVisualScale(neighborSlot));
+        };
+        // Keep a visible gap between neighbouring previews: inset this
+        // preview when the neighbour's band encroaches, instead of merely
+        // stopping at its edge (which still left previews touching).
+        const int minGap = ScaleLayoutPx(10.0f);
+        RECT leftNeighbor = {}, rightNeighbor = {};
+        neighborPreview(slot - 1, leftNeighbor);
+        neighborPreview(slot + 1, rightNeighbor);
+        preview.left = std::max(preview.left, leftNeighbor.right + minGap);
+        preview.right = std::min(preview.right, rightNeighbor.left - minGap);
+        if (preview.left > preview.right)
+        {
+            const LONG mid = (preview.left + preview.right) / 2;
+            preview.left = preview.right = mid;
+        }
+    }
     if (g_cardExitActive && slot == g_cardExitSlot && !g_cardExitGridFade)
     {
         int offset = static_cast<int>(roundf(GetCardExitOffsetY()));
@@ -5709,7 +5762,7 @@ static ID2D1GeometryGroup* GetShadowMask(float width, float height, float radius
         return nullptr;
 
     ShadowMask& slot = g_shadowMasks[g_shadowMaskNext];
-    g_shadowMaskNext = (g_shadowMaskNext + 1) % 4;
+    g_shadowMaskNext = (g_shadowMaskNext + 1) % 16;
     if (slot.geometry) slot.geometry->Release();
     slot = ShadowMask{ width, height, radius, group };
     return group;
@@ -5721,12 +5774,13 @@ static void DrawShadowLayers(ID2D1RenderTarget* target, ID2D1SolidColorBrush* br
 {
     const float sigma = ShadowSigmaPx();
     const float offsetY = ShadowOffsetPx();
-    const int kLayers = 12;
+    // Degraded paints (old hardware under load) use fewer, cheaper layers.
+    const int kLayers = PerfDegraded() ? 5 : 12;
     const float spreadMin = -0.6f * sigma;
     const float spreadMax = 2.6f * sigma;
     const float step = (spreadMax - spreadMin) / static_cast<float>(kLayers - 1);
 
-    float alphas[kLayers];
+    float alphas[12];
     for (int k = 0; k < kLayers; ++k)
     {
         const float here = ShadowProfile(spreadMin + step * k, sigma, strength);
@@ -5807,7 +5861,7 @@ static ID2D1Bitmap* GetShadowBitmap(float width, float height, float radius)
         return nullptr;
 
     ShadowBitmap& slot = g_shadowBitmaps[g_shadowBitmapNext];
-    g_shadowBitmapNext = (g_shadowBitmapNext + 1) % 4;
+    g_shadowBitmapNext = (g_shadowBitmapNext + 1) % 16;
     if (slot.bitmap) slot.bitmap->Release();
     slot = ShadowBitmap{ width, height, radius, bitmap };
     return bitmap;
@@ -5825,9 +5879,32 @@ static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strengt
     const float height = card.bottom - card.top;
     const float pad = ShadowReachPx();
 
-    // Carousel cards change size every frame, so caching only pays off in Grid.
-    ID2D1Bitmap* cached = IsGridLayout()
-        ? GetShadowBitmap(width, height, radius) : nullptr;
+    // Grid/compact shadows are cached at their exact size. Carousel cards
+    // resize every frame while sliding, so an exact-size cache never hits
+    // and the fallback rebuilt mask geometry plus 12 layered fills for
+    // every card on every frame (the main reason Carousel felt laggy
+    // next to Grid). Bucket Carousel sizes to the nearest canonical card
+    // size and stretch that soft shadow bitmap to the real card: a small
+    // stretch on a blurred shadow is imperceptible, and painting becomes
+    // one DrawBitmap per card, like in Grid.
+    ID2D1Bitmap* cached = nullptr;
+    if (IsGridLayout() || IsCompactAutomaticMode())
+    {
+        cached = GetShadowBitmap(width, height, radius);
+    }
+    else
+    {
+        const float uiScale = std::max(0.01f, g_uiScale.value);
+        const float widthU = width / uiScale;
+        const float heightU = height / uiScale;
+        const float bucketW = widthU <= 175.0f ? 110.0f
+            : (widthU <= 340.0f ? 240.0f : 440.0f);
+        const float bucketH = heightU <= 155.0f ? 120.0f
+            : (heightU <= 245.0f ? 190.0f : 300.0f);
+        const float bucketR = floorf(radius / uiScale + 0.5f);
+        cached = GetShadowBitmap(bucketW * uiScale, bucketH * uiScale,
+                                 std::max(0.0f, bucketR) * uiScale);
+    }
     if (cached)
     {
         const D2D1_RECT_F dest = D2D1::RectF(card.left - pad, card.top - pad,
@@ -5835,6 +5912,18 @@ static void PaintCardShadowD2D(const RECT& cardRect, float radius, float strengt
         g_d2dRenderTarget->DrawBitmap(cached, &dest,
             std::min(1.0f, strength / kShadowBitmapStrength),
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        return;
+    }
+
+    if (PerfDegraded())
+    {
+        // Cheapest acceptable shadow: one soft offset fill, no layers.
+        const float offY = ShadowOffsetPx();
+        g_d2dBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, strength * 0.45f));
+        const D2D1_ROUNDED_RECT simple = D2D1::RoundedRect(
+            D2D1::RectF(card.left, card.top + offY, card.right, card.bottom + offY),
+            radius, radius);
+        g_d2dRenderTarget->FillRoundedRectangle(&simple, g_d2dBrush);
         return;
     }
 
@@ -5990,6 +6079,19 @@ static void UpdateThumbnailProperties(int slot, const RECT& area, HWND source)
     slotState.hasProperties = true;
 }
 
+static double GetCachedRefreshPeriodMs()
+{
+    const double now = QpcNowMs();
+    if (now >= g_refreshPeriodNextCheckMs)
+    {
+        double vblank = 0.0, period = 0.0;
+        if (QueryVBlank(vblank, period))
+            g_cachedRefreshPeriodMs = period;
+        g_refreshPeriodNextCheckMs = now + 1000.0;
+    }
+    return g_cachedRefreshPeriodMs;
+}
+
 static void UpdateThumbnailSlots()
 {
     if (!g_selector || !LoadDwmFunctions())
@@ -6064,6 +6166,25 @@ static void UpdateThumbnailSlots()
         }
     }
 
+    // While the Carousel slides, every destination changes each frame.
+    // Pushing 7 DWM property updates at 120 fps onto a 60 Hz compositor
+    // wastes IPC and makes DWM drop/coalesce updates irregularly, which
+    // reads as judder. Throttle pushes to the refresh period; stale-slot
+    // cleanup above still runs every call, and the final position is
+    // pushed immediately once the slide ends (g_animActive goes false).
+    const bool carouselAnimating = g_animActive && !IsGridLayout() &&
+        !IsCompactAutomaticMode();
+    const double propsNow = QpcNowMs();
+    bool updateProperties = true;
+    if (carouselAnimating && g_lastThumbnailPropsMs > 0.0)
+    {
+        const double interval = GetCachedRefreshPeriodMs() * 0.92;
+        if (propsNow - g_lastThumbnailPropsMs < interval)
+            updateProperties = false;
+    }
+    if (updateProperties)
+        g_lastThumbnailPropsMs = propsNow;
+
     for (int slot = 0; slot < slotCount; ++slot)
     {
         int index = ResolveGroupIndex(slot);
@@ -6081,6 +6202,8 @@ static void UpdateThumbnailSlots()
             UnregisterThumbnailSlot(slot);
             continue;
         }
+        if (!updateProperties)
+            continue;
 
         RECT area = TransformSceneRect(GetSlotPreviewRect(slot));
         if (g_selectionExpansionActive)
@@ -6724,6 +6847,11 @@ static bool g_framePumpArmed = false;
 static bool g_frameDirty = false;
 static double g_lastSampleMs = 0.0;
 static double g_lastWakeMs = 0.0;
+// Cached vblank phase: DwmGetCompositionTimingInfo is an IPC and was being
+// issued every frame just to schedule the next wake.
+static double g_vblankBaseMs = 0.0;
+static double g_vblankPeriodMs = 0.0;
+static double g_vblankNextCheckMs = 0.0;
 
 static bool InitFramePump()
 {
@@ -6749,29 +6877,56 @@ static void ShutdownFramePump()
 
 static bool QueryVBlank(double& vblankMs, double& periodMs)
 {
-    if (!g_dwmTimingResolved)
+    // Sample DWM timing at most once a second and extrapolate the vblank
+    // phase in between. Querying on every frame cost an IPC per frame and
+    // let its latency jitter the wake schedule on busy systems.
+    const double now = QpcNowMs();
+    if (now >= g_vblankNextCheckMs || g_vblankPeriodMs <= 0.0)
     {
-        g_dwmTimingResolved = true;
-        if (LoadDwmFunctions() && g_dwmApi)
-            g_dwmGetCompositionTimingInfo =
-                reinterpret_cast<DwmGetCompositionTimingInfoFn>(
-                    GetProcAddress(g_dwmApi, "DwmGetCompositionTimingInfo"));
+        g_vblankNextCheckMs = now + 1000.0;
+        if (!g_dwmTimingResolved)
+        {
+            g_dwmTimingResolved = true;
+            if (LoadDwmFunctions() && g_dwmApi)
+                g_dwmGetCompositionTimingInfo =
+                    reinterpret_cast<DwmGetCompositionTimingInfoFn>(
+                        GetProcAddress(g_dwmApi, "DwmGetCompositionTimingInfo"));
+        }
+        if (g_dwmGetCompositionTimingInfo)
+        {
+            DWM_TIMING_INFO info = {};
+            info.cbSize = sizeof(info);
+            if (SUCCEEDED(g_dwmGetCompositionTimingInfo(nullptr, &info)) &&
+                info.qpcVBlank != 0)
+            {
+                const double toMs = 1000.0 / static_cast<double>(
+                    g_qpcFrequency > 0 ? g_qpcFrequency : 1);
+                const double period =
+                    static_cast<double>(info.qpcRefreshPeriod) * toMs;
+                if (period > 3.0 && period < 40.0)
+                {
+                    g_vblankPeriodMs = period;
+                    g_vblankBaseMs = static_cast<double>(info.qpcVBlank) * toMs;
+                }
+            }
+        }
     }
-    if (!g_dwmGetCompositionTimingInfo)
+    if (g_vblankPeriodMs <= 0.0)
         return false;
-    DWM_TIMING_INFO info = {};
-    info.cbSize = sizeof(info);
-    if (FAILED(g_dwmGetCompositionTimingInfo(nullptr, &info)))
-        return false;
-    const double toMs = 1000.0 / static_cast<double>(g_qpcFrequency > 0 ? g_qpcFrequency : 1);
-    periodMs = static_cast<double>(info.qpcRefreshPeriod) * toMs;
-    vblankMs = static_cast<double>(info.qpcVBlank) * toMs;
-    return info.qpcVBlank != 0 && periodMs > 3.0 && periodMs < 40.0;
+    periodMs = g_vblankPeriodMs;
+    const double periods = floor((now - g_vblankBaseMs) / periodMs);
+    vblankMs = g_vblankBaseMs + periods * periodMs;
+    return true;
 }
 
 static int EffectiveFps()
 {
     return std::max(1, g_effectiveFps);
+}
+
+static bool PerfDegraded()
+{
+    return g_perfDegraded && QpcNowMs() < g_perfDegradedUntilMs;
 }
 
 // Feed one measured paint duration into the load estimate. Three consecutive
@@ -6786,6 +6941,14 @@ static void NotePaintDuration(double paintMs)
     const double alpha = g_frameStats.frames < 8 ? 0.35 : 0.12;
     g_paintCostEmaMs = g_paintCostEmaMs * (1.0 - alpha) + paintMs * alpha;
 
+    // Even a 60 fps budget is being overrun: shed optional paint work
+    // for a short window instead of dropping the frame rate further.
+    if (paintMs > 1000.0 / 60.0)
+    {
+        g_perfDegraded = true;
+        g_perfDegradedUntilMs = QpcNowMs() + 1500.0;
+    }
+
     const double budgetMs = 1000.0 / static_cast<double>(EffectiveFps());
     if (paintMs > budgetMs)
     {
@@ -6798,13 +6961,14 @@ static void NotePaintDuration(double paintMs)
         g_overBudgetStreak = 0;
     }
 
-    if (g_overBudgetStreak >= 3 && g_effectiveFps > 40)
+    const int floorFps = std::min(g_animationFps, kMinEffectiveFps);
+    if (g_overBudgetStreak >= 3 && g_effectiveFps > floorFps)
     {
-        g_effectiveFps = std::max(40, g_effectiveFps / 2);
+        g_effectiveFps = std::max(floorFps, g_effectiveFps / 2);
         g_overBudgetStreak = 0;
         g_underBudgetStreak = 0;
     }
-    else if (g_underBudgetStreak >= 40 && g_effectiveFps < g_animationFps)
+    else if (g_underBudgetStreak >= 24 && g_effectiveFps < g_animationFps)
     {
         // Step back up one rung at a time toward the configured target.
         const int doubled = g_effectiveFps * 2;
@@ -6845,8 +7009,8 @@ static double NextSampleTimeMs(double now, double* wakeMs)
             // delivered late whenever thumbnail IPC pushed the total past
             // the lead, which showed as judder under video playback.
             const double workMs = std::max(g_frameWorkEmaMs, g_paintCostEmaMs);
-            double leadMs = std::max(1.0, std::min(8.0, workMs + 1.0));
-            leadMs = std::min(leadMs, period * 0.5);
+            double leadMs = std::max(1.0, std::min(12.0, workMs + 1.0));
+            leadMs = std::min(leadMs, period * 0.75);
             *wakeMs = std::max(now, sample - leadMs);
         }
         return sample;
@@ -7780,7 +7944,9 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
                 D2D1::RectF(static_cast<float>(cardRect.left) + 0.5f, static_cast<float>(cardRect.top) + 0.5f,
                             static_cast<float>(cardRect.right) - 0.5f, static_cast<float>(cardRect.bottom) - 0.5f),
                 radius, radius);
-            ID2D1LinearGradientBrush* surfaceBrush = EnsureSurfaceGradientBrush(index, selected);
+            // Degraded paints fill solid instead of shading a gradient.
+            ID2D1LinearGradientBrush* surfaceBrush = PerfDegraded()
+                ? nullptr : EnsureSurfaceGradientBrush(index, selected);
             if (surfaceBrush)
             {
                 float cardHeight = static_cast<float>(cardRect.bottom - cardRect.top);
