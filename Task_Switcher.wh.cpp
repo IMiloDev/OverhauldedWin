@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -952,7 +952,10 @@ static void UpdateUIScaleForWorkArea(const RECT& work, float dpiScale)
     float scaleY = dipHeight / kReferenceScreenHeight;
     float fit = std::max(kMinimumUiScale, std::min(1.0f, std::min(scaleX, scaleY)));
     const float userScale = static_cast<float>(g_uiScalePercent) / 100.0f;
-    g_uiScale.value = fit * dpiScale * userScale;
+    // The Carousel is 1220 wide by design; draw it at 89% so it leaves some
+    // screen around it. The Grid sizes itself from its cards.
+    const float layoutScale = IsGridLayout() ? 1.0f : 0.89f;
+    g_uiScale.value = fit * dpiScale * userScale * layoutScale;
     g_runtimeSelectorWidth = ScaleLayoutPx(static_cast<float>(kSelectorWidth));
     g_runtimeSelectorHeight = ScaleLayoutPx(
         static_cast<float>(kSelectorHeight));
