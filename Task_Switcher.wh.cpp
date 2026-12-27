@@ -23,7 +23,7 @@ Built from scratch in native C++ as a project to explore Windows APIs, graphics,
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,7 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
 
 ## Smooth Animations
 
@@ -132,6 +132,8 @@ THANKS FOR EVERYONE.
       $name: Card spacing
       $description: Space between Grid cards in logical pixels.
   $name: Grid
+  #! $showIf:
+  #!   Layout.Style: Grid
 - Appearance:
     - Theme: "System"
       $name: Theme
@@ -208,6 +210,8 @@ THANKS FOR EVERYONE.
           - "175": 175%
           - "200": 200% (fastest)
       $name: Card navigation
+      #! $showIf:
+      #!   Layout.Style: Carousel
   $name: Animation
 - Background:
     - Mode: "frosted"
