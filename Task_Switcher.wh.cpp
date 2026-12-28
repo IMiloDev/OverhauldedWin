@@ -99,14 +99,6 @@ THANKS FOR EVERYONE.
       - "Grid": Grid
   $name: Layout
 - Grid:
-    - Columns: "Auto"
-      $name: Columns
-      $description: Number of columns in Grid mode. Auto adapts to the number of open windows.
-      $options:
-      - "Auto": Automatic (default)
-      - "2": 2 columns
-      - "3": 3 columns
-      - "4": 4 columns
     - CardWidth: 340
       $name: Card width
       $description: Preferred width of each Grid card in logical pixels.
@@ -208,7 +200,7 @@ THANKS FOR EVERYONE.
       - "blurred": Fullscreen
       - "none": None
     - FrostedGlass:
-        - BlurAmount: 22
+        - BlurAmount: 10
           $name: Blur amount
           $description: Gaussian blur standard deviation in logical pixels (0-60).
         - TintColor: "#141A22"
@@ -273,7 +265,8 @@ SOFTWARE.
 #include <d2d1_1.h>
 #include <d2d1effects.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
 #include <d2d1helper.h>
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -484,7 +477,6 @@ static const int kCarouselMaxCards = 7;
 static const int kMaxGridCards = kMaxCarouselSlots;
 enum class SelectorLayoutStyle { Carousel, Grid };
 static SelectorLayoutStyle g_selectorLayoutStyle = SelectorLayoutStyle::Carousel;
-static int g_gridColumns = 0;
 static int g_gridCardWidth = 340;
 static int g_gridCardHeight = 205;
 static int g_gridGap = 18;
@@ -543,7 +535,7 @@ static void GetFullscreenBlurDimensions(int width, int height, int& blurWidth, i
 }
 
 static BaseBackgroundMode g_baseBackgroundMode = BaseBackgroundMode::Frosted;
-static float g_frostedBlurAmount = 22.0f;
+static float g_frostedBlurAmount = 10.0f;
 static COLORREF g_frostedTintColor = RGB(20, 26, 34);
 static float g_frostedTintOpacity = 0.35f;
 static int g_frostedCornerRadius = 28;
@@ -652,10 +644,6 @@ static void LoadTaskSwitcherSettings()
     g_selectorLayoutStyle = layoutStyle == L"Grid"
         ? SelectorLayoutStyle::Grid : SelectorLayoutStyle::Carousel;
 
-    std::wstring gridColumns = read(L"Grid.Columns");
-    g_gridColumns = gridColumns == L"2" ? 2
-        : gridColumns == L"3" ? 3
-        : gridColumns == L"4" ? 4 : 0;
     g_gridCardWidth = readNumber(L"Grid.CardWidth", 180, 560);
     g_gridCardHeight = readNumber(L"Grid.CardHeight", 110, 360);
     g_gridGap = readNumber(L"Grid.Gap", 4, 64);
@@ -891,8 +879,10 @@ static POINT g_hoverMousePt = {};     // hover selects only if the mouse moved
 // Paint timing, logged when the selector closes.
 struct FrameStats
 {
-    int frames = 0, partial = 0, slow = 0;
+    int frames = 0, slow = 0;
     double totalMs = 0.0, maxMs = 0.0;
+    double presentMs = 0.0; // part of totalMs spent in Present
+    double endDrawMs = 0.0; // GPU flush and copy back to the bitmap
 };
 static FrameStats g_frameStats;
 static double g_staticSelectionStartTime = 0.0;
@@ -1596,23 +1586,6 @@ static HWND g_restoreTransitionTarget = nullptr;
 static BOOL g_restoreTransitionPreviousValue = FALSE;
 static bool g_restoreTransitionOverrideActive = false;
 
-static HWND g_selector = nullptr;
-// Layered present path (normal mode): the scene is drawn into an offscreen
-// DIB (BindDC onto a memory DC, or GDI into the same DC) and presented with
-// UpdateLayeredWindow(ULW_ALPHA), so DWM composites the premultiplied
-// per-pixel-alpha surface straight on the GPU instead of the window-DC
-// copy. Fullscreen keeps its Hwnd render target; any layered failure turns
-// WS_EX_LAYERED off and falls back to the previous window-DC paint.
-static HDC g_layeredMemDc = nullptr;
-static HBITMAP g_layeredBitmap = nullptr;
-static HGDIOBJ g_layeredOldBitmap = nullptr;
-static void* g_layeredBits = nullptr;
-static int g_layeredWidth = 0;
-static int g_layeredHeight = 0;
-static HWND g_layeredHwnd = nullptr;
-static bool g_layeredFailed = false;
-static bool g_layeredLogged = false;
-static bool g_layeredStyleOn = false;
 static bool g_classesRegistered = false;
 static LONG g_uiSessionId = 0;
 static bool g_uiTabDown = false;
@@ -1727,9 +1700,23 @@ static HMODULE g_d2dApi = nullptr;
 static HMODULE g_dwriteApi = nullptr;
 
 static ID2D1Factory* g_d2dFactory = nullptr;
-static ID2D1DCRenderTarget* g_d2dDCRenderTarget = nullptr;
+// DirectComposition presentation: D2D draws straight into a swap chain that
+// DWM composites, with no copy back to system memory.
+static HWND g_selector = nullptr;
+static ID3D11Device* g_d3dDevice = nullptr;
+static ID2D1Device* g_d2dDevice = nullptr;
+static ID2D1DeviceContext* g_d2dContext = nullptr;
+static IDXGISwapChain1* g_swapChain = nullptr;
+static ID2D1Bitmap1* g_swapTarget = nullptr;
+static IDCompositionDevice* g_dcompDevice = nullptr;
+static IDCompositionTarget* g_dcompTarget = nullptr;
+static IDCompositionVisual* g_dcompVisual = nullptr;
+static HWND g_dcompHwnd = nullptr;
+static int g_swapWidth = 0;
+static int g_swapHeight = 0;
+static HMODULE g_d3d11Api = nullptr;
+static HMODULE g_dcompApi = nullptr;
 static ID2D1RenderTarget* g_d2dRenderTarget = nullptr;
-static ID2D1HwndRenderTarget* g_fsHwndRenderTarget = nullptr;
 static ID2D1SolidColorBrush* g_d2dBrush = nullptr;
 static ID2D1RadialGradientBrush* g_closeAccentBrush = nullptr;
 static ID2D1PathGeometry* g_closeButtonGeometry = nullptr;
@@ -1802,9 +1789,7 @@ static GridMetrics ComputeGridMetrics()
     GridMetrics m = {};
     const int count = std::max(1,
         std::min(static_cast<int>(g_groups.size()), kMaxGridCards));
-    int columns = g_gridColumns;
-    if (columns <= 0)
-        columns = count <= 9 ? std::min(count, 3) : 4;
+    const int columns = std::min(count, 4);
     m.columns = std::max(1, std::min(columns, count));
     m.rows = (count + m.columns - 1) / m.columns;
 
@@ -2321,137 +2306,6 @@ static ID2D1RadialGradientBrush* EnsureBackgroundSpotlightBrush()
 
 static ID2D1RadialGradientBrush* EnsureCloseAccentBrush();
 static ID2D1RadialGradientBrush* EnsureBackgroundSpotlightBrush();
-static void ReleaseLayeredSurface()
-{
-    if (g_layeredMemDc && g_layeredOldBitmap)
-        SelectObject(g_layeredMemDc, g_layeredOldBitmap);
-    if (g_layeredBitmap)
-        DeleteObject(g_layeredBitmap);
-    if (g_layeredMemDc)
-        DeleteDC(g_layeredMemDc);
-    g_layeredMemDc = nullptr;
-    g_layeredBitmap = nullptr;
-    g_layeredOldBitmap = nullptr;
-    g_layeredBits = nullptr;
-    g_layeredWidth = 0;
-    g_layeredHeight = 0;
-    g_layeredHwnd = nullptr;
-}
-
-static void SetLayeredStyle(HWND hwnd, bool on)
-{
-    if (!hwnd || !IsWindow(hwnd) || g_layeredStyleOn == on)
-        return;
-    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (on)
-        exStyle |= WS_EX_LAYERED;
-    else
-        exStyle &= ~WS_EX_LAYERED;
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
-    // FRAMECHANGED makes the style change take effect immediately.
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                 SWP_NOACTIVATE);
-    g_layeredStyleOn = on;
-}
-
-static bool EnsureLayeredSurface(HWND hwnd)
-{
-    if (!hwnd || !IsWindow(hwnd) || g_layeredFailed)
-        return false;
-    RECT rc = {};
-    if (!GetClientRect(hwnd, &rc))
-        return false;
-    const int width = rc.right - rc.left;
-    const int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0)
-        return false;
-    if (g_layeredMemDc && g_layeredBitmap && g_layeredHwnd == hwnd &&
-        width == g_layeredWidth && height == g_layeredHeight)
-        return true;
-
-    ReleaseLayeredSurface();
-
-    auto fail = [](DWORD error) {
-        if (!g_layeredLogged)
-        {
-            Wh_Log(L"[Layered] offscreen surface failed (%lu); falling back to window DC paint",
-                   static_cast<unsigned long>(error));
-            g_layeredLogged = true;
-        }
-        g_layeredFailed = true;
-        return false;
-    };
-
-    HDC screenDc = GetDC(nullptr);
-    if (!screenDc)
-        return fail(GetLastError());
-    HDC memDc = CreateCompatibleDC(screenDc);
-    if (!memDc)
-    {
-        const DWORD error = GetLastError();
-        ReleaseDC(nullptr, screenDc);
-        return fail(error);
-    }
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height; // top-down: row 0 is the top row
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screenDc, &info, DIB_RGB_COLORS,
-                                      &bits, nullptr, 0);
-    const DWORD error = GetLastError();
-    ReleaseDC(nullptr, screenDc);
-    if (!bitmap || !bits)
-    {
-        DeleteDC(memDc);
-        return fail(error ? error : ERROR_INVALID_PARAMETER);
-    }
-    g_layeredMemDc = memDc;
-    g_layeredBitmap = bitmap;
-    g_layeredBits = bits;
-    g_layeredOldBitmap = SelectObject(memDc, bitmap);
-    g_layeredWidth = width;
-    g_layeredHeight = height;
-    g_layeredHwnd = hwnd;
-    return true;
-}
-
-static bool PresentLayeredWindow(HWND hwnd)
-{
-    if (!g_layeredMemDc || !g_layeredBitmap ||
-        g_layeredWidth <= 0 || g_layeredHeight <= 0)
-        return false;
-    RECT windowRect = {};
-    if (!GetWindowRect(hwnd, &windowRect))
-        return false;
-    POINT dstPos = { windowRect.left, windowRect.top };
-    POINT srcPos = { 0, 0 };
-    SIZE size = { g_layeredWidth, g_layeredHeight };
-    BLENDFUNCTION blend = {};
-    blend.BlendOp = AC_SRC_OVER;
-    blend.BlendFlags = 0;
-    blend.SourceConstantAlpha = 255;
-    blend.AlphaFormat = AC_SRC_ALPHA; // per-pixel, premultiplied source
-    if (!UpdateLayeredWindow(hwnd, nullptr, &dstPos, &size, g_layeredMemDc,
-                             &srcPos, 0, &blend, ULW_ALPHA))
-    {
-        if (!g_layeredLogged)
-        {
-            Wh_Log(L"[Layered] UpdateLayeredWindow failed (%lu); falling back to window DC paint",
-                   static_cast<unsigned long>(GetLastError()));
-            g_layeredLogged = true;
-        }
-        g_layeredFailed = true;
-        ReleaseLayeredSurface();
-        SetLayeredStyle(hwnd, false);
-        return false;
-    }
-    return true;
-}
 
 static void PaintSelectorScene(HWND hwnd, HDC hdc);
 static void UpdateSelectorSurfaceTransform();
@@ -3673,8 +3527,8 @@ static void ApplySelectorVisuals(HWND hwnd)
         return;
 
     const bool useTransparentDwmBackground = !IsFullscreenBackdropActive();
-    MARGINS margins = useTransparentDwmBackground
-        ? MARGINS{ -1, -1, -1, -1 } : MARGINS{ 0, 0, 0, 0 };
+    // Transparency comes from the composition surface; no glass frame needed.
+    MARGINS margins = { 0, 0, 0, 0 };
     typedef HRESULT (WINAPI* DwmExtendFrameIntoClientAreaFn)(HWND, const MARGINS*);
     DwmExtendFrameIntoClientAreaFn pDwmExtendFrameIntoClientArea =
         reinterpret_cast<DwmExtendFrameIntoClientAreaFn>(
@@ -4232,6 +4086,184 @@ static void ReleaseDWriteFormats()
     g_dwriteFormatsScale = 0.0f;
 }
 
+// Releases everything tied to the window (swap chain and composition tree).
+static void ReleaseCompositionSurface()
+{
+    if (g_d2dContext)
+        g_d2dContext->SetTarget(nullptr);
+    ReleaseComObject(g_swapTarget);
+    if (g_dcompTarget)
+        g_dcompTarget->SetRoot(nullptr);
+    if (g_dcompDevice)
+        g_dcompDevice->Commit();
+    ReleaseComObject(g_dcompVisual);
+    ReleaseComObject(g_dcompTarget);
+    ReleaseComObject(g_swapChain);
+    g_dcompHwnd = nullptr;
+    g_swapWidth = 0;
+    g_swapHeight = 0;
+}
+
+static void ReleaseCompositionDevice()
+{
+    ReleaseCompositionSurface();
+    ReleaseComObject(g_dcompDevice);
+    ReleaseComObject(g_d2dContext);
+    ReleaseComObject(g_d2dDevice);
+    ReleaseComObject(g_d3dDevice);
+}
+
+static bool EnsureCompositionDevice()
+{
+    if (g_d2dContext && g_dcompDevice)
+        return true;
+    if (!g_d2dFactory)
+        return false;
+    ReleaseCompositionDevice();
+
+    if (!g_d3d11Api)
+        g_d3d11Api = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!g_dcompApi)
+        g_dcompApi = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    typedef HRESULT (WINAPI* DCompCreateFn)(IDXGIDevice*, REFIID, void**);
+    D3D11CreateDeviceFn createD3D = g_d3d11Api ? reinterpret_cast<D3D11CreateDeviceFn>(
+        GetProcAddress(g_d3d11Api, "D3D11CreateDevice")) : nullptr;
+    DCompCreateFn createDcomp = g_dcompApi ? reinterpret_cast<DCompCreateFn>(
+        GetProcAddress(g_dcompApi, "DCompositionCreateDevice")) : nullptr;
+    if (!createD3D || !createDcomp)
+        return false;
+
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = createD3D(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                           nullptr, 0, D3D11_SDK_VERSION, &g_d3dDevice, nullptr, nullptr);
+    if (FAILED(hr))
+        hr = createD3D(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+                       nullptr, 0, D3D11_SDK_VERSION, &g_d3dDevice, nullptr, nullptr);
+
+    IDXGIDevice* dxgiDevice = nullptr;
+    if (SUCCEEDED(hr))
+        hr = g_d3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+    // The factory is created as ID2D1Factory1 in LoadD2DAndDWrite.
+    if (SUCCEEDED(hr))
+        hr = static_cast<ID2D1Factory1*>(g_d2dFactory)->CreateDevice(dxgiDevice, &g_d2dDevice);
+    if (SUCCEEDED(hr))
+        hr = g_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                                              &g_d2dContext);
+    if (SUCCEEDED(hr))
+        hr = createDcomp(dxgiDevice, IID_PPV_ARGS(&g_dcompDevice));
+    ReleaseComObject(dxgiDevice);
+    if (FAILED(hr))
+    {
+        Wh_Log(L"[DComp] device creation failed: 0x%08X", static_cast<unsigned>(hr));
+        ReleaseCompositionDevice();
+        return false;
+    }
+
+    g_d2dContext->SetDpi(96.0f, 96.0f);
+    // ClearType needs an opaque background; this surface is transparent.
+    g_d2dContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    return true;
+}
+
+static bool EnsureCompositionSurface(HWND hwnd)
+{
+    if (!EnsureCompositionDevice())
+        return false;
+    RECT rc = {};
+    if (!GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0)
+        return false;
+    const int width = rc.right;
+    const int height = rc.bottom;
+    if (g_swapTarget && g_dcompHwnd == hwnd &&
+        width == g_swapWidth && height == g_swapHeight)
+        return true;
+
+    HRESULT hr = S_OK;
+    g_d2dContext->SetTarget(nullptr);
+    ReleaseComObject(g_swapTarget);
+    if (g_swapChain && g_dcompHwnd == hwnd)
+    {
+        hr = g_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    }
+    else
+    {
+        ReleaseCompositionSurface();
+        IDXGIDevice* dxgiDevice = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory2* factory = nullptr;
+        hr = g_d3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+        if (SUCCEEDED(hr))
+            hr = dxgiDevice->GetAdapter(&adapter);
+        if (SUCCEEDED(hr))
+            hr = adapter->GetParent(IID_PPV_ARGS(&factory));
+        if (SUCCEEDED(hr))
+        {
+            DXGI_SWAP_CHAIN_DESC1 desc = {};
+            desc.Width = width;
+            desc.Height = height;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.BufferCount = 2;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+            hr = factory->CreateSwapChainForComposition(g_d3dDevice, &desc,
+                                                        nullptr, &g_swapChain);
+        }
+        ReleaseComObject(factory);
+        ReleaseComObject(adapter);
+        ReleaseComObject(dxgiDevice);
+        // Not topmost: DWM thumbnails must stay above the drawn cards.
+        if (SUCCEEDED(hr))
+            hr = g_dcompDevice->CreateTargetForHwnd(hwnd, FALSE, &g_dcompTarget);
+        if (SUCCEEDED(hr))
+            hr = g_dcompDevice->CreateVisual(&g_dcompVisual);
+        if (SUCCEEDED(hr))
+            hr = g_dcompVisual->SetContent(g_swapChain);
+        if (SUCCEEDED(hr))
+            hr = g_dcompTarget->SetRoot(g_dcompVisual);
+        if (SUCCEEDED(hr))
+            hr = g_dcompDevice->Commit();
+    }
+
+    IDXGISurface* surface = nullptr;
+    if (SUCCEEDED(hr))
+        hr = g_swapChain->GetBuffer(0, IID_PPV_ARGS(&surface));
+    if (SUCCEEDED(hr))
+    {
+        const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
+            static_cast<D2D1_BITMAP_OPTIONS>(D2D1_BITMAP_OPTIONS_TARGET |
+                                             D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        hr = g_d2dContext->CreateBitmapFromDxgiSurface(surface, &properties,
+                                                       &g_swapTarget);
+    }
+    ReleaseComObject(surface);
+    if (FAILED(hr))
+    {
+        Wh_Log(L"[DComp] surface creation failed: 0x%08X", static_cast<unsigned>(hr));
+        ReleaseCompositionSurface();
+        return false;
+    }
+    g_d2dContext->SetTarget(g_swapTarget);
+    g_dcompHwnd = hwnd;
+    g_swapWidth = width;
+    g_swapHeight = height;
+    return true;
+}
+
+// Leaves an empty frame behind, so reopening never flashes the previous one.
+static void ClearCompositionSurface()
+{
+    if (!g_d2dContext || !g_swapTarget || !g_swapChain)
+        return;
+    g_d2dContext->BeginDraw();
+    g_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    if (SUCCEEDED(g_d2dContext->EndDraw()))
+        g_swapChain->Present(0, 0);
+}
+
 static bool LoadD2DAndDWrite()
 {
     if (g_d2dFactory && g_d2dRenderTarget && g_dwriteFactory &&
@@ -4255,24 +4287,16 @@ static bool LoadD2DAndDWrite()
         if (pD2D1CreateFactory)
         {
             D2D1_FACTORY_OPTIONS options = { D2D1_DEBUG_LEVEL_NONE };
-            pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIidD2D1Factory, &options,
+            pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIidD2D1Factory1, &options,
                                reinterpret_cast<void**>(&g_d2dFactory));
         }
     }
 
-    if (g_d2dFactory && !g_d2dDCRenderTarget)
+    if (g_d2dFactory && !g_d2dRenderTarget && EnsureCompositionDevice())
     {
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_HARDWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT
-        );
-        if (SUCCEEDED(g_d2dFactory->CreateDCRenderTarget(&props, &g_d2dDCRenderTarget)))
-        {
-            g_d2dRenderTarget = g_d2dDCRenderTarget;
-            g_d2dRenderTarget->CreateSolidColorBrush(
-                D2D1::ColorF(D2D1::ColorF::White), &g_d2dBrush);
-        }
+        g_d2dRenderTarget = g_d2dContext;
+        g_d2dRenderTarget->CreateSolidColorBrush(
+            D2D1::ColorF(D2D1::ColorF::White), &g_d2dBrush);
     }
 
     if (g_dwriteApi && !g_dwriteFactory)
@@ -4352,7 +4376,7 @@ static bool LoadD2DAndDWrite()
         g_dwriteFormatsScale = g_uiScale.value;
     }
 
-    return (g_d2dFactory != nullptr && g_d2dDCRenderTarget != nullptr);
+    return (g_d2dFactory != nullptr && g_d2dRenderTarget != nullptr);
 }
 
 static ID2D1Bitmap* CreateD2DBitmapFromHIcon(ID2D1RenderTarget* renderTarget, HICON hIcon)
@@ -4560,12 +4584,13 @@ static void UnloadD2DAndDWrite()
     g_closeButtonGeometryRect = {};
     if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = nullptr; }
     g_d2dRenderTarget = nullptr;
-    if (g_fsHwndRenderTarget) { g_fsHwndRenderTarget->Release(); g_fsHwndRenderTarget = nullptr; }
-    if (g_d2dDCRenderTarget) { g_d2dDCRenderTarget->Release(); g_d2dDCRenderTarget = nullptr; }
+    ReleaseCompositionDevice();
     if (g_d2dFactory) { g_d2dFactory->Release(); g_d2dFactory = nullptr; }
 
     if (g_dwriteApi) { FreeLibrary(g_dwriteApi); g_dwriteApi = nullptr; }
     if (g_d2dApi) { FreeLibrary(g_d2dApi); g_d2dApi = nullptr; }
+    if (g_dcompApi) { FreeLibrary(g_dcompApi); g_dcompApi = nullptr; }
+    if (g_d3d11Api) { FreeLibrary(g_d3d11Api); g_d3d11Api = nullptr; }
 }
 
 static void ReleaseD2DDeviceResources()
@@ -4595,14 +4620,7 @@ static void ReleaseD2DDeviceResources()
     if (g_ambientShadowBrush) { g_ambientShadowBrush->Release(); g_ambientShadowBrush = nullptr; }
     g_backgroundSpotlightBrushColor = CLR_INVALID;
     if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = nullptr; }
-    if (g_d2dRenderTarget == g_fsHwndRenderTarget)
-    {
-        if (g_fsHwndRenderTarget) { g_fsHwndRenderTarget->Release(); g_fsHwndRenderTarget = nullptr; }
-    }
-    else if (g_d2dRenderTarget == g_d2dDCRenderTarget)
-    {
-        if (g_d2dDCRenderTarget) { g_d2dDCRenderTarget->Release(); g_d2dDCRenderTarget = nullptr; }
-    }
+    ReleaseCompositionDevice();
     g_d2dRenderTarget = nullptr;
     RequestFrame();
 }
@@ -5976,6 +5994,59 @@ static double GetCachedRefreshPeriodMs()
     return g_cachedRefreshPeriodMs;
 }
 
+// When the Carousel moves, the same windows change slot. Move their live DWM
+// thumbnails along instead of registering them again, which left a gap with
+// only the icon showing. Returns true if any thumbnail changed slot.
+static bool ReassignThumbnails(int slotCount)
+{
+    ThumbnailSlot previous[kMaxCarouselSlots];
+    HWND wanted[kMaxCarouselSlots] = {};
+    for (int i = 0; i < kMaxCarouselSlots; ++i)
+    {
+        previous[i] = g_thumbnailSlots[i];
+        g_thumbnailSlots[i] = ThumbnailSlot{};
+    }
+
+    bool changed = false;
+    // First keep the ones already in place, then move the rest.
+    for (int slot = 0; slot < slotCount; ++slot)
+    {
+        const int index = ResolveGroupIndex(slot);
+        wanted[slot] = index >= 0 ? g_groups[index].representativeWindow : nullptr;
+        if (wanted[slot] && previous[slot].thumbnail &&
+            previous[slot].source == wanted[slot])
+        {
+            g_thumbnailSlots[slot] = previous[slot];
+            previous[slot] = ThumbnailSlot{};
+        }
+    }
+    for (int slot = 0; slot < slotCount; ++slot)
+    {
+        if (!wanted[slot] || g_thumbnailSlots[slot].thumbnail)
+            continue;
+        for (int from = 0; from < kMaxCarouselSlots; ++from)
+        {
+            if (previous[from].thumbnail && previous[from].source == wanted[slot])
+            {
+                g_thumbnailSlots[slot] = previous[from];
+                previous[from] = ThumbnailSlot{};
+                changed = true;
+                break;
+            }
+        }
+    }
+    // Windows that left the visible range.
+    for (int i = 0; i < kMaxCarouselSlots; ++i)
+    {
+        if (previous[i].thumbnail && g_dwmUnregisterThumbnail)
+        {
+            g_dwmUnregisterThumbnail(previous[i].thumbnail);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 static void UpdateThumbnailSlots()
 {
     if (!g_selector || !LoadDwmFunctions())
@@ -5999,6 +6070,7 @@ static void UpdateThumbnailSlots()
     // (stale, overlapping previews in Carousel).
     // Property updates for already-registered slots run every frame but
     // no-op without IPC when destination/source/opacity are unchanged.
+    bool slotsChanged = ReassignThumbnails(slotCount);
     int registersLeft = 4;
     const int selectedSlot = GetSelectedSlot();
     // Pass 0 visits only the selected slot; pass 1 sweeps round-robin from
@@ -6044,6 +6116,7 @@ static void UpdateThumbnailSlots()
                     }
                 }
                 --registersLeft;
+                slotsChanged = true;
                 if (pass == 1)
                     g_thumbnailSlotCursor = (slot + 1) % slotCount;
             }
@@ -6060,7 +6133,8 @@ static void UpdateThumbnailSlots()
         !IsCompactAutomaticMode();
     const double propsNow = QpcNowMs();
     bool updateProperties = true;
-    if (carouselAnimating && g_lastThumbnailPropsMs > 0.0)
+    // A moved or new thumbnail must be placed now, or it shows on the wrong card.
+    if (carouselAnimating && !slotsChanged && g_lastThumbnailPropsMs > 0.0)
     {
         const double interval = GetCachedRefreshPeriodMs() * 0.92;
         if (propsNow - g_lastThumbnailPropsMs < interval)
@@ -6909,45 +6983,8 @@ static double NextSampleTimeMs(double now, double* wakeMs)
     return now;
 }
 
-// While only the selection frame moves, repaint just the two cards involved.
-static bool InvalidateFrameAreaOnly()
-{
-    static int lastSelected = -1, lastHovered = -1, lastCount = -1;
-    static bool lastClose = false;
-    const int count = static_cast<int>(g_groups.size());
-    const bool unchanged = lastSelected == g_selected && lastHovered == g_hoveredSlot &&
-        lastClose == g_hoveredCloseButton && lastCount == count;
-    lastSelected = g_selected;
-    lastHovered = g_hoveredSlot;
-    lastClose = g_hoveredCloseButton;
-    lastCount = count;
-
-    if (!unchanged || !IsGridLayout() || !g_frameAnimating ||
-        IsFullscreenBackdropActive() || g_staticSelectionAnimating ||
-        g_layoutTransitionActive || g_cardExitActive ||
-        (g_selectorAnimation != SelectorAnimationState::Open &&
-         g_selectorAnimation != SelectorAnimationState::SelectionChange) ||
-        g_selected < 0 || g_selected >= count)
-        return false;
-
-    RECT dirty = GetSlotCardRect(g_selected);
-    const RECT from = {
-        static_cast<LONG>(floorf(g_frameFrom.left)),
-        static_cast<LONG>(floorf(g_frameFrom.top)),
-        static_cast<LONG>(ceilf(g_frameFrom.right)),
-        static_cast<LONG>(ceilf(g_frameFrom.bottom))
-    };
-    UnionRect(&dirty, &dirty, &from);
-    const int extra = ScaleLayoutPx(10.0f);
-    InflateRect(&dirty, extra, extra);
-    InvalidateRect(g_selector, &dirty, FALSE);
-    return true;
-}
-
 static void InvalidateSelectorForFrame()
 {
-    if (InvalidateFrameAreaOnly())
-        return;
     if (IsFullscreenBackdropActive() && g_fsSharpD2D && g_fsBlurD2D &&
         !g_selectionExpansionActive &&
         g_scenePresence >= 1.0f && g_scenePresence <= 1.0001f)
@@ -7543,132 +7580,24 @@ static ID2D1RoundedRectangleGeometry* GetCachedCardMask(const D2D1_ROUNDED_RECT&
 
 static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc);
 
-static void ReleaseD2DResourcesForTargetSwitch()
-{
-    for (auto& group : g_groups)
-    {
-        if (group.iconBitmap) { group.iconBitmap->Release(); group.iconBitmap = nullptr; }
-        if (group.surfaceBrushNormal) { group.surfaceBrushNormal->Release(); group.surfaceBrushNormal = nullptr; }
-        if (group.surfaceBrushSelected) { group.surfaceBrushSelected->Release(); group.surfaceBrushSelected = nullptr; }
-    }
-    ReleaseCachedD2DObjects();
-    ReleaseFullscreenD2DBitmaps();
-    if (g_closeAccentBrush) { g_closeAccentBrush->Release(); g_closeAccentBrush = nullptr; }
-    if (g_backgroundSpotlightBrush) { g_backgroundSpotlightBrush->Release(); g_backgroundSpotlightBrush = nullptr; }
-    if (g_ambientShadowBrush) { g_ambientShadowBrush->Release(); g_ambientShadowBrush = nullptr; }
-    g_backgroundSpotlightBrushColor = CLR_INVALID;
-    if (g_d2dBrush) { g_d2dBrush->Release(); g_d2dBrush = nullptr; }
-}
-
-static bool SetActiveD2DTarget(ID2D1RenderTarget* target)
-{
-    if (!target)
-        return false;
-    if (g_d2dRenderTarget != target)
-    {
-        ReleaseD2DResourcesForTargetSwitch();
-        g_d2dRenderTarget = target;
-    }
-    return true;
-}
-
-static bool EnsureFullscreenGpuTarget(HWND hwnd)
-{
-    if (!g_d2dFactory || !hwnd || !IsWindow(hwnd))
-        return false;
-    RECT rc = {};
-    if (!GetClientRect(hwnd, &rc))
-        return false;
-    const UINT width = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
-    const UINT height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
-    if (!g_fsHwndRenderTarget)
-    {
-        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_HARDWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                              D2D1_ALPHA_MODE_IGNORE),
-            96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_NONE,
-            D2D1_FEATURE_LEVEL_DEFAULT);
-        const D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps =
-            D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(width, height));
-        const HRESULT hr = g_d2dFactory->CreateHwndRenderTarget(
-            props, hwndProps, &g_fsHwndRenderTarget);
-        if (FAILED(hr) || !g_fsHwndRenderTarget)
-        {
-            Wh_Log(L"EnsureFullscreenGpuTarget: CreateHwndRenderTarget failed: 0x%08X",
-                   static_cast<unsigned>(hr));
-            if (g_fsHwndRenderTarget) { g_fsHwndRenderTarget->Release(); g_fsHwndRenderTarget = nullptr; }
-            return false;
-        }
-    }
-    else
-    {
-        const D2D1_SIZE_U current = g_fsHwndRenderTarget->GetPixelSize();
-        if (current.width != width || current.height != height)
-        {
-            const HRESULT hr = g_fsHwndRenderTarget->Resize(D2D1::SizeU(width, height));
-            if (FAILED(hr))
-            {
-                Wh_Log(L"EnsureFullscreenGpuTarget: Resize failed: 0x%08X",
-                       static_cast<unsigned>(hr));
-                if (g_d2dRenderTarget == g_fsHwndRenderTarget)
-                    g_d2dRenderTarget = nullptr;
-                g_fsHwndRenderTarget->Release();
-                g_fsHwndRenderTarget = nullptr;
-                return false;
-            }
-        }
-    }
-    return SetActiveD2DTarget(g_fsHwndRenderTarget);
-}
-
 static void PaintSelectorScene(HWND hwnd, HDC hdc)
 {
-    if (IsFullscreenBackdropActive())
+    // Paints are frequent, so log a failure once until a paint succeeds.
+    static bool failureLogged = false;
+    if (!LoadD2DAndDWrite() || !g_d2dBrush || !EnsureCompositionSurface(hwnd) ||
+        (IsFullscreenBackdropActive() && !EnsureFullscreenD2DBitmaps()))
     {
-        // Paints are frequent, so log the failure once until a paint succeeds.
-        static bool fullscreenPaintFailureLogged = false;
-        if (!LoadD2DAndDWrite() || !EnsureFullscreenGpuTarget(hwnd) ||
-            !LoadD2DAndDWrite() || !g_d2dRenderTarget || !g_d2dBrush ||
-            !EnsureFullscreenD2DBitmaps())
+        if (!failureLogged)
         {
-            if (!fullscreenPaintFailureLogged)
-            {
-                Wh_Log(L"PaintSelectorScene: fullscreen GPU target unavailable; skipping paint");
-                fullscreenPaintFailureLogged = true;
-            }
-            return;
+            Wh_Log(L"[DComp] surface unavailable; skipping paint");
+            failureLogged = true;
         }
-        fullscreenPaintFailureLogged = false;
-        // The fullscreen Hwnd render target owns the window surface, so the
-        // layered style must be off while it presents.
-        SetLayeredStyle(hwnd, false);
-        PaintSelectorSceneImpl(hwnd, hdc);
+        // A removed GPU device (driver reset) is rebuilt on the next paint.
+        if (g_d3dDevice && FAILED(g_d3dDevice->GetDeviceRemovedReason()))
+            ReleaseD2DDeviceResources();
         return;
     }
-
-    // Preferred (normal mode): draw into the offscreen layered surface and
-    // present it with UpdateLayeredWindow, so DWM composites the
-    // premultiplied per-pixel-alpha bitmap on the GPU. The DC render target
-    // binds to the memory DC exactly as it bound to the window DC, and the
-    // GDI fallback draws into the same DC. Any failure removes
-    // WS_EX_LAYERED and falls through to the previous window-DC paint.
-    if (!g_layeredFailed && EnsureLayeredSurface(hwnd))
-    {
-        SetLayeredStyle(hwnd, true);
-        if (g_layeredBits)
-            memset(g_layeredBits, 0,
-                   static_cast<size_t>(g_layeredWidth) *
-                   static_cast<size_t>(g_layeredHeight) * 4u);
-        if (g_d2dDCRenderTarget)
-            SetActiveD2DTarget(g_d2dDCRenderTarget);
-        PaintSelectorSceneImpl(hwnd, g_layeredMemDc);
-        if (PresentLayeredWindow(hwnd))
-            return;
-    }
-
-    if (g_d2dDCRenderTarget)
-        SetActiveD2DTarget(g_d2dDCRenderTarget);
+    failureLogged = false;
     PaintSelectorSceneImpl(hwnd, hdc);
 }
 
@@ -7683,41 +7612,10 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
 
     const bool fullscreenBackdrop = IsFullscreenBackdropActive();
     const bool frostedMode = IsFrostedBackgroundActive();
-    const bool d2dLoaded = LoadD2DAndDWrite() && g_d2dRenderTarget && g_d2dBrush;
-
-    const bool usingFullscreenGpu = fullscreenBackdrop &&
-        g_fsHwndRenderTarget && g_d2dRenderTarget == g_fsHwndRenderTarget;
-    // Bind only the invalid area when the scene is at rest, so less is copied.
-    RECT bindRect = clientRect;
-    RECT paintBox = {};
-    float sceneX = 1.0f, sceneY = 1.0f;
-    GetSceneScale(sceneX, sceneY);
-    // Painting into the offscreen layered surface always covers the whole
-    // client: a clipped BindDC there would leave the rest transparent-black
-    // in the presented bitmap. The partial bind stays for the window DC.
-    const bool paintingLayered = !fullscreenBackdrop && hdc &&
-        g_layeredMemDc && hdc == g_layeredMemDc;
-    if (!fullscreenBackdrop && !paintingLayered && !g_selectionExpansionActive &&
-        sceneX == 1.0f && sceneY == 1.0f && g_sceneOpacity >= 0.999f &&
-        GetClipBox(hdc, &paintBox) > NULLREGION)
-        IntersectRect(&bindRect, &paintBox, &clientRect);
-    const bool partialPaint = !EqualRect(&bindRect, &clientRect);
-    const D2D1::Matrix3x2F baseTransform = D2D1::Matrix3x2F::Translation(
-        static_cast<float>(-bindRect.left), static_cast<float>(-bindRect.top));
-    if (partialPaint)
-        ++g_frameStats.partial;
-    bool d2dActive = d2dLoaded && (usingFullscreenGpu ||
-        (!fullscreenBackdrop && g_d2dDCRenderTarget &&
-         SUCCEEDED(g_d2dDCRenderTarget->BindDC(hdc, &bindRect))));
-
-    if (fullscreenBackdrop && !usingFullscreenGpu)
-        return;
-
-    if (d2dActive)
     {
         g_d2dRenderTarget->BeginDraw();
         g_d2dRenderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        g_d2dRenderTarget->SetTransform(baseTransform);
+        g_d2dRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
         g_d2dRenderTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         if (fullscreenBackdrop)
             DrawFullscreenBackgroundD2D();
@@ -7726,6 +7624,8 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
             const HRESULT drawResult = g_d2dRenderTarget->EndDraw();
             if (drawResult == static_cast<HRESULT>(0x8899000C))
                 ReleaseD2DDeviceResources();
+            else
+                g_swapChain->Present(0, 0);
             return;
         }
         RECT sceneRect = { 0, 0, g_runtimeSelectorWidth, g_runtimeSelectorHeight };
@@ -8011,124 +7911,21 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
         }
         g_d2dRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
         g_d2dRenderTarget->PopAxisAlignedClip();
+        const double endDrawStart = QpcNowMs();
         const HRESULT drawResult = g_d2dRenderTarget->EndDraw();
+        g_frameStats.endDrawMs += QpcNowMs() - endDrawStart;
         if (drawResult == static_cast<HRESULT>(0x8899000C))
+        {
             ReleaseD2DDeviceResources();
-        return;
-    }
-
-    if (fullscreenBackdrop)
-    {
-        return;
-    }
-
-    static bool frostedGpuUnavailableLogged = false;
-    if (frostedMode && !d2dActive)
-    {
-        if (!frostedGpuUnavailableLogged)
-        {
-            Wh_Log(L"Frosted background: GPU render target unavailable; skipping paint");
-            frostedGpuUnavailableLogged = true;
+            return;
         }
-        return;
+        const double presentStart = QpcNowMs();
+        const HRESULT presented = g_swapChain->Present(0, 0);
+        g_frameStats.presentMs += QpcNowMs() - presentStart;
+        if (presented == DXGI_ERROR_DEVICE_REMOVED ||
+            presented == DXGI_ERROR_DEVICE_RESET)
+            ReleaseD2DDeviceResources();
     }
-    frostedGpuUnavailableLogged = false;
-
-    if (g_selectionExpansionActive)
-    {
-        HBRUSH glassClearBrush = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-        if (glassClearBrush)
-            FillRect(hdc, &clientRect, glassClearBrush);
-        return;
-    }
-
-    for (int slot = 0; slot < GetCarouselSlotCount(); ++slot)
-    {
-        if (ResolveGroupIndex(slot) < 0)
-            continue;
-        bool shadowSelected = IsSlotSelected(slot);
-        int shadowRadius = shadowSelected
-            ? ScaleLayoutPx(static_cast<float>(g_cardStyle.selectedCornerRadius))
-            : ScaleLayoutPx(static_cast<float>(g_cardStyle.cornerRadius));
-        PaintCardShadowGDI(hdc, GetSlotCardRect(slot), shadowRadius,
-                           shadowSelected ? 0.65f : 0.50f);
-    }
-
-    for (int drawIndex = 0; drawIndex < GetCarouselSlotCount(); ++drawIndex)
-    {
-        const int slot = drawIndex;
-        int index = ResolveGroupIndex(slot);
-        if (index < 0)
-            continue;
-        float dist = GetSlotSelectionDistance(slot);
-        bool selected = IsSlotSelected(slot);
-        RECT cardRect = GetSlotCardRect(slot);
-        int radius = selected ? ScaleLayoutPx(static_cast<float>(g_cardStyle.selectedCornerRadius))
-                              : ScaleLayoutPx(static_cast<float>(g_cardStyle.cornerRadius));
-        DrawCardGlowAndBorderGDI(hdc, cardRect, radius, selected);
-        PaintSlotHeaderGDI(hdc, slot, index, selected, dist);
-        if (g_hoveredSlot == slot)
-        {
-            HPEN hoverPen = CreatePen(PS_SOLID, 1, RGB(110, 116, 130));
-            if (hoverPen)
-            {
-                RECT hoverRect = cardRect;
-                hoverRect.left -= 3; hoverRect.top -= 3;
-                hoverRect.right += 3; hoverRect.bottom += 3;
-                HGDIOBJ oldPen = SelectObject(hdc, hoverPen);
-                if (oldPen && oldPen != HGDI_ERROR)
-                {
-                    HGDIOBJ nullBrush = GetStockObject(NULL_BRUSH);
-                    HGDIOBJ oldBrush = nullBrush ? SelectObject(hdc, nullBrush) : nullptr;
-                    if (oldBrush && oldBrush != HGDI_ERROR)
-                    {
-                        RoundRect(hdc, hoverRect.left, hoverRect.top,
-                                  hoverRect.right, hoverRect.bottom,
-                                  radius + 2, radius + 2);
-                        SelectObject(hdc, oldBrush);
-                    }
-                    SelectObject(hdc, oldPen);
-                }
-                DeleteObject(hoverPen);
-            }
-            RECT closeRect = GetCloseHoverButtonRect(slot);
-            if (g_hoveredCloseButton)
-            {
-                RECT buttonRect = closeRect;
-                int buttonPad = ScaleLayoutPx(2.0f);
-                buttonRect.left -= buttonPad; buttonRect.top -= buttonPad;
-                buttonRect.right += buttonPad; buttonRect.bottom += buttonPad;
-                HBRUSH buttonBrush = CreateSolidBrush(RGB(24, 8, 10));
-                HPEN buttonPen = CreatePen(PS_SOLID, 1, RGB(122, 36, 42));
-                if (buttonBrush && buttonPen)
-                {
-                    HGDIOBJ oldBrush = SelectObject(hdc, buttonBrush);
-                    if (oldBrush && oldBrush != HGDI_ERROR)
-                    {
-                        HGDIOBJ oldPen = SelectObject(hdc, buttonPen);
-                        if (oldPen && oldPen != HGDI_ERROR)
-                        {
-                            RoundRect(hdc, buttonRect.left, buttonRect.top,
-                                        buttonRect.right, buttonRect.bottom,
-                                        ScaleLayoutPx(12.0f), ScaleLayoutPx(6.0f));
-                            SelectObject(hdc, oldPen);
-                        }
-                        SelectObject(hdc, oldBrush);
-                    }
-                }
-                if (buttonBrush)
-                    DeleteObject(buttonBrush);
-                if (buttonPen)
-                    DeleteObject(buttonPen);
-            }
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, g_hoveredCloseButton ? RGB(220, 100, 104) : RGB(158, 61, 64));
-            HGDIOBJ oldFont = g_selectedNameFont ? SelectObject(hdc, g_selectedNameFont) : nullptr;
-            DrawTextW(hdc, L"\x00D7", -1, &closeRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
-        }
-    }
-    PaintCounterGDI(hdc);
 }
 
 static void UiHandleSettingsChanged();
@@ -8203,8 +8000,7 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
             if (IsGridLayout())
             {
                 const int count = GetCarouselSlotCount();
-                int columns = g_gridColumns;
-                if (columns <= 0) columns = count <= 9 ? std::min(count, 3) : 4;
+                const int columns = std::min(count, 4);
                 StartSlide(-std::max(1, columns));
             }
             return 0;
@@ -8212,8 +8008,7 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
             if (IsGridLayout())
             {
                 const int count = GetCarouselSlotCount();
-                int columns = g_gridColumns;
-                if (columns <= 0) columns = count <= 9 ? std::min(count, 3) : 4;
+                const int columns = std::min(count, 4);
                 StartSlide(std::max(1, columns));
             }
             return 0;
@@ -8404,8 +8199,7 @@ static LRESULT CALLBACK SelectorWndProc(HWND hwnd, UINT message, WPARAM wParam, 
         UnregisterAllThumbnails();
         if (g_selector == hwnd)
             g_selector = nullptr;
-        ReleaseLayeredSurface();
-        g_layeredStyleOn = false;
+        ReleaseCompositionSurface();
         return 0;
     }
 
@@ -8515,7 +8309,8 @@ static bool InitializePersistentSelector()
         return false;
 
     HWND selector = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+            WS_EX_NOREDIRECTIONBITMAP,
         kWindowClassName, L"",
         WS_POPUP,
         0, 0, 1, 1,
@@ -8528,7 +8323,6 @@ static bool InitializePersistentSelector()
     }
 
     g_selector = selector;
-    g_layeredStyleOn = true;
     RemoveNativeSelectorFrame(g_selector);
     ApplySelectorVisuals(g_selector);
 
@@ -8680,11 +8474,13 @@ static void HideSelectorForSession()
     g_backgroundSpotlightActive = false;
     if (g_frameStats.frames > 0)
     {
-        Wh_Log(L"[PERF] windows=%d layout=%s frames=%d partial=%d avg=%.2fms max=%.2fms slow=%d (budget %.2fms)",
+        Wh_Log(L"[PERF] windows=%d layout=%s frames=%d avg=%.2fms enddraw=%.2fms present=%.2fms max=%.2fms slow=%d (budget %.2fms)",
                static_cast<int>(g_groups.size()),
                IsGridLayout() ? L"Grid" : L"Carousel",
-               g_frameStats.frames, g_frameStats.partial,
-               g_frameStats.totalMs / g_frameStats.frames, g_frameStats.maxMs,
+               g_frameStats.frames,
+               g_frameStats.totalMs / g_frameStats.frames,
+               g_frameStats.endDrawMs / g_frameStats.frames,
+               g_frameStats.presentMs / g_frameStats.frames, g_frameStats.maxMs,
                g_frameStats.slow, 1000.0 / static_cast<double>(EffectiveFps()));
         g_frameStats = FrameStats{};
         g_effectiveFps = g_animationFps;
@@ -8709,6 +8505,7 @@ static void HideSelectorForSession()
     g_frostedBackdrop->Hide();
 
     UnregisterAllThumbnails();
+    ClearCompositionSurface();
     ShowWindow(g_selector, SW_HIDE);
     if (wasFullscreen)
     {
