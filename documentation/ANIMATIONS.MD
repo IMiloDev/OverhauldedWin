@@ -15,6 +15,7 @@ Set by **Background and selector animation style**. The whole selector scales an
 | Linear | 200 ms | 150 ms | Grows from 92% and slows down on arrival; no overshoot. |
 | RCT | 320 ms | 320 ms | Fades while unfolding from a horizontal line, and folds back into it. |
 | Bouncy | 380 ms | 150 ms | Grows from 88% with a spring bounce. |
+|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/carousel/open-close/dynamic.webp)|
 
 With the **Fullscreen** background the times are shorter (Cinematic 180 ms, Linear and RCT 120 ms, Bouncy 380 ms to open and 150 ms to close), and the blurred backdrop reveals from the centre.
 
@@ -37,6 +38,7 @@ The cards slide along a curved path while the centre stays fixed. Each card chan
 | Smooth (default) | 170 ms | Eases in and out, with a 2.5% pulse as the card settles. |
 | Linear | 170 ms | Constant speed, no pulse. |
 | Bouncy | 200 ms | Spring movement, with a 4.5% pulse. |
+|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/carousel/desplacement/smooth.webp)|
 
 **Motion speed** changes these durations too. Pressing again mid-slide continues from the current position.
 
