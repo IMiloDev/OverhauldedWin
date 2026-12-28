@@ -14,8 +14,6 @@ Set by **Background and selector animation style**. The whole selector scales an
 |Grows from 86% with a slight overshoot; shrinks back with acceleration.| Grows from 92% and slows down on arrival; no overshoot.|Fades while unfolding from a horizontal line, and folds back into it. | Grows from 88% with a spring bounce. |
 |![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/carousel/open/dynamic.webp)|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/carousel/open/linear.webp)|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/carousel/open/rct.webp)|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/carousel/open/bouncy.webp)
 
-With the **Fullscreen** background the times are shorter (Cinematic 180 ms, Linear and RCT 120 ms, Bouncy 380 ms to open and 150 ms to close), and the blurred backdrop reveals from the centre.
-
 ### Confirming a window
 
 With **Expand selected window** on, the selected preview grows until it covers the real window’s position, then the window is activated. It takes 200 ms (*fixed*). Minimized windows are activated directly.
