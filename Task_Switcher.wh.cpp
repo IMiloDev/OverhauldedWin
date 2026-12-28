@@ -896,12 +896,12 @@ static D2D1_RECT_F g_frameFrom = {};
 static D2D1_RECT_F g_frameDrawn = {}; // last rect on screen
 static float g_frameStartSides = 1.0f;
 static float g_frameSides = 1.0f;     // 0 = only the travelling edges, 1 = closed
-// Compact Grid travel (up to 3 windows, single row): the frame retracts its
-// sides, stretches its top/bottom edges to the next card (leading edge first,
-// trailing edge after) and grows the sides again on arrival, instead of
-// closing, teleporting and reopening.
+// Straight moves (same row or column): the frame retracts its sides, stretches
+// towards the next card (leading edge first) and closes again on arrival.
+// Diagonal moves close on the old card and open on the new one instead.
 static bool g_frameTravel = false;
-static float g_frameTravelSign = 1.0f; // +1 towards the right, -1 towards the left
+static float g_frameTravelSign = 1.0f; // +1 right/down, -1 left/up
+static bool g_frameTravelVertical = false;
 static POINT g_hoverMousePt = {};     // hover selects only if the mouse moved
 // Paint timing, logged when the selector closes.
 struct FrameStats
@@ -7291,15 +7291,12 @@ static void PaintSelectionFrameD2D()
             g_frameStartSides = g_frameSides;
             g_frameStartMs = FrameClockNow();
             g_frameAnimating = true;
-            // Compact Grid (single row of up to 3 cards, or 4 cards with
-            // the 4-column option active): travel the frame to the
-            // neighbouring card instead of closing and reopening.
-            const int slotCount = GetCarouselSlotCount();
-            const int delta = slot - g_frameSlot;
-            const bool fourColumns = slotCount == 4 && g_gridColumns == 4;
-            g_frameTravel = (slotCount >= 2 && slotCount <= 3 || fourColumns) &&
-                (delta == 1 || delta == -1);
-            g_frameTravelSign = delta < 0 ? -1.0f : 1.0f;
+            const int columns = std::max(1, ComputeGridMetrics().columns);
+            const bool sameRow = slot / columns == g_frameSlot / columns;
+            const bool sameColumn = slot % columns == g_frameSlot % columns;
+            g_frameTravel = sameRow || sameColumn;
+            g_frameTravelVertical = !sameRow && sameColumn;
+            g_frameTravelSign = slot < g_frameSlot ? -1.0f : 1.0f;
         }
         g_frameSlot = slot;
     }
@@ -7322,18 +7319,24 @@ static void PaintSelectionFrameD2D()
             const float lead = EaseOutCubic(stretch);
             const float trail = EaseOutCubic(
                 Clamp01((stretch - 0.28f) / 0.72f));
-            if (g_frameTravelSign > 0.0f)
+            const bool forward = g_frameTravelSign > 0.0f;
+            const float nearSide = forward ? trail : lead;
+            const float farSide = forward ? lead : trail;
+            const D2D1_RECT_F& from = g_frameFrom;
+            if (g_frameTravelVertical)
             {
-                r.left = LerpFloat(g_frameFrom.left, target.left, trail);
-                r.right = LerpFloat(g_frameFrom.right, target.right, lead);
+                r.top = LerpFloat(from.top, target.top, nearSide);
+                r.bottom = LerpFloat(from.bottom, target.bottom, farSide);
+                r.left = LerpFloat(from.left, target.left, lead);
+                r.right = LerpFloat(from.right, target.right, lead);
             }
             else
             {
-                r.right = LerpFloat(g_frameFrom.right, target.right, trail);
-                r.left = LerpFloat(g_frameFrom.left, target.left, lead);
+                r.left = LerpFloat(from.left, target.left, nearSide);
+                r.right = LerpFloat(from.right, target.right, farSide);
+                r.top = LerpFloat(from.top, target.top, lead);
+                r.bottom = LerpFloat(from.bottom, target.bottom, lead);
             }
-            r.top = LerpFloat(g_frameFrom.top, target.top, lead);
-            r.bottom = LerpFloat(g_frameFrom.bottom, target.bottom, lead);
             sides = p < 0.68f
                 ? g_frameStartSides * (1.0f - retract)
                 : EaseOutCubic(grow);
@@ -7382,16 +7385,26 @@ static void PaintSelectionFrameD2D()
         return;
     }
 
-    // Open frame: clip the outline to a top band and a bottom band.
-    const float length = r.bottom - r.top;
+    // Open frame: clip the outline to two bands, one per travelling edge
+    // (top/bottom, or left/right when moving vertically).
+    const bool vertical = g_frameAnimating && g_frameTravel && g_frameTravelVertical;
+    const float length = vertical ? r.right - r.left : r.bottom - r.top;
     const float corner = std::min(radius, length * 0.5f);
     const float depth = corner + (length * 0.5f - corner) * sides;
     for (int edge = 0; edge < 2; ++edge)
     {
         D2D1_RECT_F clip = D2D1::RectF(r.left - stroke, r.top - stroke,
                                        r.right + stroke, r.bottom + stroke);
-        if (edge == 0) clip.bottom = r.top + depth;
-        else clip.top = r.bottom - depth;
+        if (vertical)
+        {
+            if (edge == 0) clip.right = r.left + depth;
+            else clip.left = r.right - depth;
+        }
+        else
+        {
+            if (edge == 0) clip.bottom = r.top + depth;
+            else clip.top = r.bottom - depth;
+        }
         g_d2dRenderTarget->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         g_d2dRenderTarget->DrawRoundedRectangle(&shape, g_d2dBrush, stroke);
         g_d2dRenderTarget->PopAxisAlignedClip();
