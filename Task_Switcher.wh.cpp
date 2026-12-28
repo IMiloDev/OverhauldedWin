@@ -38,23 +38,6 @@ The visual system uses a Black Obsidian surface with:
 
 The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
 
-## Smooth Animations
-
-### Open / Close
-
-![OverhauldedWin Open Animation](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/open.webp)
-
-### Navigation
-
-![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/desplacement.webp)
-
-### Window Close
-
-![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/close_window.webp)
-
----
-
-
 ## Controls
 
 | Shortcut                                     | Action                        |
@@ -66,7 +49,7 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `Alt + Tab` + arrows                         | Navigate through the selector |
 | `AltGr + Tab` + arrows                       | Navigate through the selector |
 
-## What's New in 1.3.3
+## What's New in 1.4.0
 
 - **Frosted Glass:** New live desktop backdrop with GPU-accelerated Gaussian blur.
 - **Customizable backgrounds:** Adjust blur intensity, tint, opacity and corner radius.
@@ -99,7 +82,7 @@ This project is licensed under the [MIT License](https://github.com/IMiloDev/Ove
 
 THANKS FOR EVERYONE.
 
-![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/preview.gif)
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/preview.gif)
 */
 // ==/WindhawkModReadme==
 
