@@ -53,11 +53,19 @@ The card flies up or down and fades out (360 ms). The remaining cards then slide
 
 Cards never grow. The selection is shown by a blue frame around the card, moved by the keyboard, the wheel or mouse hover. Each frame animation lasts 280 ms.
 
+### Opening and closing
+
+| Cinematic | Linear | Rct | Bouncy |
+|---|---|---|---|
+|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/grid/open/gdynamic.webp)|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/grid/open/glinear.webp)|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/grid/open/grct.webp)|![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/grid/open/gbouncy.webp)|
+
 ### Same row: stretch
 
 1. The left and right sides retract towards the top and bottom.
 2. The top and bottom lines stretch to the next card: the leading end goes first and the trailing end catches up.
 3. The sides grow back from those two lines and close the frame.
+
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/grid/desplacement.webp)
 
 ### Same column: vertical stretch
 
@@ -76,3 +84,5 @@ Changing selection mid-animation continues from what is on screen.
 
 1. The card fades out in place (360 ms) and the frame is hidden.
 2. The other cards slide to their new cells while the panel resizes (280 ms).
+
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/grid/cut.webp)
