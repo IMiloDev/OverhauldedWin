@@ -24,23 +24,6 @@ The visual system uses a Black Obsidian surface with:
 
 The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
 
-## Smooth Animations
-
-### Open / Close
-
-![OverhauldedWin Open Animation](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/open.webp)
-
-### Navigation
-
-![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/desplacement.webp)
-
-### Window Close
-
-![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/close_window.webp)
-
----
-
-
 ## Controls
 
 | Shortcut                                     | Action                        |
@@ -52,15 +35,15 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `Alt + Tab` + arrows                         | Navigate through the selector |
 | `AltGr + Tab` + arrows                       | Navigate through the selector |
 
-## What's New in 1.3.3
+## What's New in 1.4.0
 
-- **Frosted Glass:** New live desktop backdrop with GPU-accelerated Gaussian blur.
-- **Customizable backgrounds:** Adjust blur intensity, tint, opacity and corner radius.
-- **Four background modes:** Frosted Glass, Transparent - DWM, Fullscreen and None.
-- **Improved window activation:** Better handling of minimized and elevated applications.
-- **Refined animations:** Smoother window expansion and better synchronization with DWM transitions.
-- **Multi-monitor improvements:** More accurate positioning and DPI-aware scaling.
-- **Animation settings:** Independent controls for card navigation and selector transitions.
+- **New Grid design:** the panel resizes to its content, with narrower cards that fit the previews.
+- **Selection frame:** it moves between cards with its own animation, instead of enlarging the card.
+- **Mouse hover:** pointing at a card in Grid selects it.
+- **Smoother closing:** a closed window fades out and the other cards rearrange.
+- **Performance:** cached shadows, layered window presentation and adaptive frame rate under load.
+- **Smaller Carousel:** 89% of its previous size.
+- **Cleaner settings:** only the options for the chosen layout are shown (Windhawk 2.0).
 
 
 ## Compatibility
@@ -85,4 +68,4 @@ This project is licensed under the [MIT License](https://github.com/IMiloDev/Ove
 
 THANKS FOR EVERYONE.
 
-![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/preview.gif)
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/preview.gif)
