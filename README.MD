@@ -35,7 +35,7 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `Alt + Tab` + arrows                         | Navigate through the selector |
 | `AltGr + Tab` + arrows                       | Navigate through the selector |
 
-You can also see [how the animations work](ANIMATIONS.MD).
+### You can also see [how the animations work](ANIMATION.MD).
 
 ## What's New in 1.4.0
 
