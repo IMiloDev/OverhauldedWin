@@ -19,11 +19,11 @@ A modern, fluid and highly visual replacement for the native Windows Alt+Tab exp
 Built from scratch in native C++ as a project to explore Windows APIs, graphics, animation systems and desktop customization. You can also see the original [GITHUB REPOSITORY](https://github.com/IMiloDev/OverhauldedWin) to send me issues.
 
 ## Screenshot 
-![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/reallayout.png)
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/task_switcher.png)
 
 Overhaulded also aims to remain visually distinct from other Windows task-switcher projects while exploring its own interaction and visual language.
 
-## Design 
+## Design
 
 Overhaulded focuses on a dark, minimal interface inspired by modern desktop UI design while keeping the selector feeling native to Windows.
 
@@ -36,7 +36,24 @@ The visual system uses a Black Obsidian surface with:
 - Smooth transitions
 - A fixed central visualizer
 
-The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface.
+The central visualizer remains fixed while the cards move through the carousel, creating the impression of navigating through a physical stack of windows rather than moving the entire interface. An optional adaptive Grid layout presents all open windows in a centered arrangement while reusing the same card rendering, per-window icon-derived colors, DWM previews and background materials.
+
+## Smooth Animations
+
+### Open / Close
+
+![OverhauldedWin Open Animation](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/open.webp)
+
+### Navigation
+
+![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/desplacement.webp)
+
+### Window Close
+
+![OverhauldedWin](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/close_window.webp)
+
+---
+
 
 ## Controls
 
@@ -49,17 +66,15 @@ The central visualizer remains fixed while the cards move through the carousel, 
 | `Alt + Tab` + arrows                         | Navigate through the selector |
 | `AltGr + Tab` + arrows                       | Navigate through the selector |
 
-You can also see [how the animations work](documentation/ANIMATIONS.MD).
+## What's New in 1.3.3
 
-## What's New in 1.4.0
-
-- **New Grid design:** the panel resizes to its content, with narrower cards that fit the previews.
-- **Selection frame:** it moves between cards with its own animation, instead of enlarging the card.
-- **Mouse hover:** pointing at a card in Grid selects it.
-- **Smoother closing:** a closed window fades out and the other cards rearrange.
-- **Performance:** cached shadows, layered window presentation and adaptive frame rate under load.
-- **Smaller Carousel:** 89% of its previous size.
-- **Cleaner settings:** only the options for the chosen layout are shown (Windhawk 2.0).
+- **Frosted Glass:** New live desktop backdrop with GPU-accelerated Gaussian blur.
+- **Customizable backgrounds:** Adjust blur intensity, tint, opacity and corner radius.
+- **Three background modes:** Frosted Glass, Transparent - DWM and None.
+- **Improved window activation:** Better handling of minimized and elevated applications.
+- **Refined animations:** Smoother window expansion and better synchronization with DWM transitions.
+- **Multi-monitor improvements:** More accurate positioning and DPI-aware scaling.
+- **Animation settings:** Independent controls for card navigation and selector transitions.
 
 
 ## Compatibility
@@ -84,7 +99,7 @@ This project is licensed under the [MIT License](https://github.com/IMiloDev/Ove
 
 THANKS FOR EVERYONE.
 
-![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/animations/preview.gif)
+![OverhauldedWin Task Switcher](https://raw.githubusercontent.com/IMiloDev/OverhauldedWin/main/assets/icons/preview.gif)
 */
 // ==/WindhawkModReadme==
 
@@ -265,7 +280,6 @@ SOFTWARE.
 #include <d2d1effects.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <dcomp.h>
 #include <d2d1helper.h>
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -374,6 +388,33 @@ template <>
 inline constexpr winrt::guid winrt::impl::guid_v<
     ABI::Windows::UI::Composition::ICompositorDesktopInterop>{
     0x29E691FA, 0x4567, 0x4DCA, {0xB3, 0x19, 0xD0, 0xF2, 0x07, 0xEB, 0x68, 0x07}};
+
+namespace ABI {
+namespace Windows {
+namespace UI {
+namespace Composition {
+
+#undef INTERFACE
+#define INTERFACE ICompositorInterop
+DECLARE_INTERFACE_IID_(ICompositorInterop, IUnknown,
+                       "25297D5C-3AD4-4C9C-B5CF-E36A38512330")
+{
+    STDMETHOD(CreateCompositionSurfaceForHandle)(HANDLE handle, void** result) PURE;
+    STDMETHOD(CreateCompositionSurfaceForSwapChain)(IUnknown* swapChain,
+                                                    void** result) PURE;
+    STDMETHOD(CreateGraphicsDevice)(IUnknown* device, void** result) PURE;
+};
+#undef INTERFACE
+
+} // namespace Composition
+} // namespace UI
+} // namespace Windows
+} // namespace ABI
+
+template <>
+inline constexpr winrt::guid winrt::impl::guid_v<
+    ABI::Windows::UI::Composition::ICompositorInterop>{
+    0x25297D5C, 0x3AD4, 0x4C9C, {0xB5, 0xCF, 0xE3, 0x6A, 0x38, 0x51, 0x23, 0x30}};
 
 static const GUID kGaussianBlurEffectClsid = {
     0x1feb6d69, 0x2fe6, 0x4ac9, { 0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5 }
@@ -1123,14 +1164,16 @@ static void ReleaseUiThreadCommand(const MSG& msg);
 class FrostedBackdropHost
 {
 public:
-    bool Prepare(HWND selector, float blurAmount)
+    bool Prepare(HWND selector, float blurAmount, bool blurVisible)
     {
         if (!selector || !IsWindow(selector) || !EnsureInit(selector))
             return false;
 
         blurAmount = std::max(0.0f, std::min(60.0f, blurAmount));
-        if (std::fabs(blurAmount - builtBlur_) > 0.01f)
+        if (blurVisible && std::fabs(blurAmount - builtBlur_) > 0.01f)
             RebuildBrush(blurAmount);
+        try { visual_.IsVisible(blurVisible && builtBlur_ >= 0.0f); }
+        catch (...) {}
 
         return IsReady();
     }
@@ -1172,20 +1215,17 @@ public:
             // as the Direct2D-rendered selector content.
             float scaleX = 1.0f;
             float scaleY = 1.0f;
-            // RCT folds into a line, so only there the blur has to follow.
-            // Elsewhere it keeps its size and just fades, which is cheaper.
-            if (g_animationStyle == AnimationStyle::Rct)
-                GetSceneScale(scaleX, scaleY);
-            visual_.CenterPoint({
+            GetSceneScale(scaleX, scaleY);
+            root_.CenterPoint({
                 static_cast<float>(width) * pixelToDip * 0.5f,
                 static_cast<float>(height) * pixelToDip * 0.5f,
                 0.0f});
-            visual_.Scale({scaleX, scaleY, 1.0f});
-            visual_.Offset({
+            root_.Scale({scaleX, scaleY, 1.0f});
+            root_.Offset({
                 static_cast<float>(g_selectionExpansionSceneOffset.x) * pixelToDip,
                 static_cast<float>(g_selectionExpansionSceneOffset.y) * pixelToDip,
                 0.0f});
-            visual_.Opacity(opacity_);
+            root_.Opacity(opacity_);
         }
         catch (...)
         {
@@ -1208,11 +1248,57 @@ public:
     void SetOpacity(float opacity)
     {
         opacity_ = std::max(0.0f, std::min(1.0f, opacity));
-        if (visual_)
+        if (root_)
         {
-            try { visual_.Opacity(opacity_); }
+            try { root_.Opacity(opacity_); }
             catch (...) {}
         }
+    }
+
+    HWND HostWindow() const { return host_; }
+
+    // Shows the cards' swap chain on top of the blur, in the same tree.
+    bool SetContent(IUnknown* swapChain)
+    {
+        if (!content_)
+            return false;
+        try
+        {
+            if (!swapChain)
+            {
+                content_.Brush(nullptr);
+                return true;
+            }
+            auto interop = compositor_.as<
+                ABI::Windows::UI::Composition::ICompositorInterop>();
+            wuc::ICompositionSurface surface{nullptr};
+            if (FAILED(interop->CreateCompositionSurfaceForSwapChain(
+                    swapChain, reinterpret_cast<void**>(winrt::put_abi(surface)))))
+                return false;
+            auto brush = compositor_.CreateSurfaceBrush(surface);
+            brush.Stretch(wuc::CompositionStretch::Fill);
+            content_.Brush(brush);
+            return true;
+        }
+        catch (...) { return false; }
+    }
+
+    // Hides the backdrop and the selector in the same window update.
+    void HideWith(HWND selector)
+    {
+        const UINT flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        HDWP batch = BeginDeferWindowPos(2);
+        if (batch)
+            batch = DeferWindowPos(batch, selector, nullptr, 0, 0, 0, 0, flags);
+        if (batch && host_ && shown_)
+            batch = DeferWindowPos(batch, host_, nullptr, 0, 0, 0, 0, flags);
+        if (!batch || !EndDeferWindowPos(batch))
+        {
+            ShowWindow(selector, SW_HIDE);
+            Hide();
+        }
+        shown_ = false;
     }
 
     void Hide()
@@ -1308,8 +1394,14 @@ private:
             visual_ = compositor_.CreateSpriteVisual();
             visual_.RelativeSizeAdjustment({1.0f, 1.0f});
             clip_ = compositor_.CreateRectangleClip();
-            visual_.Clip(clip_);
-            target_.Root(visual_);
+            root_ = compositor_.CreateContainerVisual();
+            root_.RelativeSizeAdjustment({1.0f, 1.0f});
+            root_.Clip(clip_);
+            content_ = compositor_.CreateSpriteVisual();
+            content_.RelativeSizeAdjustment({1.0f, 1.0f});
+            root_.Children().InsertAtBottom(visual_);
+            root_.Children().InsertAtTop(content_);
+            target_.Root(root_);
         }
         catch (const winrt::hresult_error& e)
         {
@@ -1364,14 +1456,12 @@ private:
         {
             Wh_Log(L"Frosted backdrop brush creation failed: 0x%08X",
                    static_cast<unsigned>(e.code()));
-            failed_ = true;
-            Hide();
+            builtBlur_ = -1.0f;
         }
         catch (...)
         {
             Wh_Log(L"Frosted backdrop brush creation failed with an unknown exception");
-            failed_ = true;
-            Hide();
+            builtBlur_ = -1.0f;
         }
     }
 
@@ -1381,6 +1471,9 @@ private:
         Hide();
         try { if (visual_) visual_.Brush(nullptr); } catch (...) {}
         clip_ = nullptr;
+        try { if (content_) content_.Brush(nullptr); } catch (...) {}
+        content_ = nullptr;
+        root_ = nullptr;
         visual_ = nullptr;
         try { if (target_) target_.Root(nullptr); } catch (...) {}
         target_ = nullptr;
@@ -1459,6 +1552,8 @@ private:
     wuc::Compositor compositor_{nullptr};
     wucd::DesktopWindowTarget target_{nullptr};
     wuc::SpriteVisual visual_{nullptr};
+    wuc::ContainerVisual root_{nullptr};
+    wuc::SpriteVisual content_{nullptr};
     wuc::RectangleClip clip_{nullptr};
 };
 
@@ -1678,14 +1773,10 @@ static ID2D1Device* g_d2dDevice = nullptr;
 static ID2D1DeviceContext* g_d2dContext = nullptr;
 static IDXGISwapChain1* g_swapChain = nullptr;
 static ID2D1Bitmap1* g_swapTarget = nullptr;
-static IDCompositionDevice* g_dcompDevice = nullptr;
-static IDCompositionTarget* g_dcompTarget = nullptr;
-static IDCompositionVisual* g_dcompVisual = nullptr;
 static HWND g_dcompHwnd = nullptr;
 static int g_swapWidth = 0;
 static int g_swapHeight = 0;
 static HMODULE g_d3d11Api = nullptr;
-static HMODULE g_dcompApi = nullptr;
 static ID2D1RenderTarget* g_d2dRenderTarget = nullptr;
 static ID2D1SolidColorBrush* g_d2dBrush = nullptr;
 static ID2D1RadialGradientBrush* g_closeAccentBrush = nullptr;
@@ -3499,6 +3590,15 @@ static void ApplySelectorVisuals(HWND hwnd)
         g_dwmGlassEnabled = SUCCEEDED(frameResult);
     }
 
+    // A DWM show/hide fade on only one of the two layers would desync them.
+    BOOL noTransitions = TRUE;
+    g_dwmSetWindowAttribute(hwnd, kDwmTransitionsForcedDisabled,
+                            &noTransitions, sizeof(noTransitions));
+    if (g_frostedBackdrop && g_frostedBackdrop->HostWindow())
+        g_dwmSetWindowAttribute(g_frostedBackdrop->HostWindow(),
+                                kDwmTransitionsForcedDisabled,
+                                &noTransitions, sizeof(noTransitions));
+
     DWORD backdrop = kDwmSbtNone;
     g_dwmSetWindowAttribute(hwnd, kDwmWaSystemBackdropType,
                             &backdrop, sizeof(backdrop));
@@ -3623,12 +3723,8 @@ static void ReleaseCompositionSurface()
     if (g_d2dContext)
         g_d2dContext->SetTarget(nullptr);
     ReleaseComObject(g_swapTarget);
-    if (g_dcompTarget)
-        g_dcompTarget->SetRoot(nullptr);
-    if (g_dcompDevice)
-        g_dcompDevice->Commit();
-    ReleaseComObject(g_dcompVisual);
-    ReleaseComObject(g_dcompTarget);
+    if (g_frostedBackdrop)
+        g_frostedBackdrop->SetContent(nullptr);
     ReleaseComObject(g_swapChain);
     g_dcompHwnd = nullptr;
     g_swapWidth = 0;
@@ -3638,7 +3734,6 @@ static void ReleaseCompositionSurface()
 static void ReleaseCompositionDevice()
 {
     ReleaseCompositionSurface();
-    ReleaseComObject(g_dcompDevice);
     ReleaseComObject(g_d2dContext);
     ReleaseComObject(g_d2dDevice);
     ReleaseComObject(g_d3dDevice);
@@ -3646,7 +3741,7 @@ static void ReleaseCompositionDevice()
 
 static bool EnsureCompositionDevice()
 {
-    if (g_d2dContext && g_dcompDevice)
+    if (g_d2dContext)
         return true;
     if (!g_d2dFactory)
         return false;
@@ -3654,14 +3749,9 @@ static bool EnsureCompositionDevice()
 
     if (!g_d3d11Api)
         g_d3d11Api = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!g_dcompApi)
-        g_dcompApi = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    typedef HRESULT (WINAPI* DCompCreateFn)(IDXGIDevice*, REFIID, void**);
     D3D11CreateDeviceFn createD3D = g_d3d11Api ? reinterpret_cast<D3D11CreateDeviceFn>(
         GetProcAddress(g_d3d11Api, "D3D11CreateDevice")) : nullptr;
-    DCompCreateFn createDcomp = g_dcompApi ? reinterpret_cast<DCompCreateFn>(
-        GetProcAddress(g_dcompApi, "DCompositionCreateDevice")) : nullptr;
-    if (!createD3D || !createDcomp)
+    if (!createD3D)
         return false;
 
     const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -3680,8 +3770,6 @@ static bool EnsureCompositionDevice()
     if (SUCCEEDED(hr))
         hr = g_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
                                               &g_d2dContext);
-    if (SUCCEEDED(hr))
-        hr = createDcomp(dxgiDevice, IID_PPV_ARGS(&g_dcompDevice));
     ReleaseComObject(dxgiDevice);
     if (FAILED(hr))
     {
@@ -3744,17 +3832,11 @@ static bool EnsureCompositionSurface(HWND hwnd)
         ReleaseComObject(factory);
         ReleaseComObject(adapter);
         ReleaseComObject(dxgiDevice);
-        // Not topmost: DWM thumbnails must stay above the drawn cards.
-        if (SUCCEEDED(hr))
-            hr = g_dcompDevice->CreateTargetForHwnd(hwnd, FALSE, &g_dcompTarget);
-        if (SUCCEEDED(hr))
-            hr = g_dcompDevice->CreateVisual(&g_dcompVisual);
-        if (SUCCEEDED(hr))
-            hr = g_dcompVisual->SetContent(g_swapChain);
-        if (SUCCEEDED(hr))
-            hr = g_dcompTarget->SetRoot(g_dcompVisual);
-        if (SUCCEEDED(hr))
-            hr = g_dcompDevice->Commit();
+        // The cards live in the backdrop window, below this one, so the DWM
+        // thumbnails of the selector window always stay on top of them.
+        if (SUCCEEDED(hr) && (!g_frostedBackdrop ||
+                              !g_frostedBackdrop->SetContent(g_swapChain)))
+            hr = E_FAIL;
     }
 
     IDXGISurface* surface = nullptr;
@@ -4120,7 +4202,6 @@ static void UnloadD2DAndDWrite()
 
     if (g_dwriteApi) { FreeLibrary(g_dwriteApi); g_dwriteApi = nullptr; }
     if (g_d2dApi) { FreeLibrary(g_d2dApi); g_d2dApi = nullptr; }
-    if (g_dcompApi) { FreeLibrary(g_dcompApi); g_dcompApi = nullptr; }
     if (g_d3d11Api) { FreeLibrary(g_d3d11Api); g_d3d11Api = nullptr; }
 }
 
@@ -5794,9 +5875,7 @@ static void ApplyScenePresence(float presence)
         ? EaseSmooth(std::min(1.0f, presence) / 0.38f)
         : EaseSmooth(std::min(1.0f, presence) / 0.45f);
     g_frostedBackdrop->SetOpacity(g_sceneOpacity);
-    g_carouselSpread = cinematic
-        ? 0.93f + 0.07f * presence
-        : 0.96f + 0.04f * presence;
+    g_carouselSpread = 1.0f;
 }
 
 static float SpringResponseRaw(float t)
@@ -6016,6 +6095,7 @@ static void StartSelectionExpansion(HWND target)
     g_uiTabDown = false;
     g_tabRepeatStarted = false;
     KillTimer(g_selector, kTabRepeatTimerId);
+    ClearCompositionSurface();
     g_frostedBackdrop->Hide();
     // Keep DWM glass enabled so the selector remains transparent during expansion.
     g_backgroundSpotlightActive = false;
@@ -6546,6 +6626,25 @@ static bool SceneIsAnimating()
            g_selectorAnimation == SelectorAnimationState::Closing;
 }
 
+// While opening or closing, the compositor scales and fades the drawn panel,
+// so there is nothing to draw again unless the content itself changed.
+static bool OnlyScenePresenceChanged()
+{
+    static int lastSelected = -1, lastHovered = -1, lastCount = -1;
+    static bool lastClose = false;
+    const int count = static_cast<int>(g_groups.size());
+    const bool same = lastSelected == g_selected && lastHovered == g_hoveredSlot &&
+        lastClose == g_hoveredCloseButton && lastCount == count;
+    lastSelected = g_selected;
+    lastHovered = g_hoveredSlot;
+    lastClose = g_hoveredCloseButton;
+    lastCount = count;
+    return same && !g_animActive && !g_staticSelectionAnimating &&
+        !g_layoutTransitionActive && !g_frameAnimating && !g_cardExitActive &&
+        (g_selectorAnimation == SelectorAnimationState::Opening ||
+         g_selectorAnimation == SelectorAnimationState::Closing);
+}
+
 static void RunFrame()
 {
     if (!g_framePumpArmed)
@@ -6582,8 +6681,11 @@ static void RunFrame()
     {
         g_frameDirty = false;
         UpdateThumbnailSlots();
-        InvalidateSelectorForFrame();
-        UpdateWindow(g_selector);
+        if (!OnlyScenePresenceChanged())
+        {
+            InvalidateSelectorForFrame();
+            UpdateWindow(g_selector);
+        }
     }
 
     NoteFrameWorkDuration(QpcNowMs() - frameStartMs);
@@ -6592,7 +6694,7 @@ static void RunFrame()
     {
         g_frostedBackdrop->Hide();
     }
-    else if (IsFrostedBackgroundActive() && g_frostedBackdrop->IsReady())
+    else if (g_frostedBackdrop->IsReady())
     {
         g_frostedBackdrop->SetOpacity(g_sceneOpacity);
         g_frostedBackdrop->SyncGeometry(
@@ -7118,27 +7220,6 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
             static_cast<float>(sceneRect.bottom));
         g_d2dRenderTarget->PushAxisAlignedClip(
             sceneClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        float sceneScaleX = 1.0f;
-        float sceneScaleY = 1.0f;
-        GetSceneScale(sceneScaleX, sceneScaleY);
-        ID2D1Layer* sceneOpacityLayer = nullptr;
-        if (g_sceneOpacity < 0.999f)
-            sceneOpacityLayer = AcquireD2DLayer(g_sceneLayer);
-        if (sceneOpacityLayer)
-        {
-            D2D1_LAYER_PARAMETERS opacityParameters = D2D1::LayerParameters(
-                D2D1::InfiniteRect(), nullptr,
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                D2D1::Matrix3x2F::Identity(), g_sceneOpacity, nullptr,
-                D2D1_LAYER_OPTIONS_NONE);
-            g_d2dRenderTarget->PushLayer(&opacityParameters, sceneOpacityLayer);
-        }
-
-        if (sceneScaleX != 1.0f || sceneScaleY != 1.0f)
-        {
-            g_d2dRenderTarget->SetTransform(GetSceneTransform());
-        }
-
         if (g_baseBackgroundMode != BaseBackgroundMode::None)
         {
             const float width = static_cast<float>(sceneRect.right);
@@ -7384,10 +7465,6 @@ static void PaintSelectorSceneImpl(HWND hwnd, HDC hdc)
         if (IsGridLayout())
             PaintSelectionFrameD2D();
         PaintCounterD2D();
-        if (sceneOpacityLayer)
-        {
-            g_d2dRenderTarget->PopLayer();
-        }
         g_d2dRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
         g_d2dRenderTarget->PopAxisAlignedClip();
         const double endDrawStart = QpcNowMs();
@@ -7856,10 +7933,10 @@ static bool CreateSelector(bool shiftHeld)
     SetWindowPos(g_selector, HWND_TOPMOST, x, y,
                  g_runtimeSelectorWidth, g_runtimeSelectorHeight,
                  SWP_NOACTIVATE | SWP_HIDEWINDOW);
-    const bool frostedBackdropReady = IsFrostedBackgroundActive() &&
-        g_frostedBackdrop->Prepare(g_selector, g_frostedBlurAmount);
-    if (IsFrostedBackgroundActive() && !frostedBackdropReady)
-        Wh_Log(L"Frosted backdrop preparation failed; selector will continue without it");
+    const bool frostedBackdropReady = g_frostedBackdrop->Prepare(
+        g_selector, g_frostedBlurAmount, IsFrostedBackgroundActive());
+    if (!frostedBackdropReady)
+        Wh_Log(L"Composition host preparation failed; the cards cannot be shown");
     ApplySelectorRoundedRegion(g_selector);
     ApplySelectorVisuals(g_selector);
     if (g_groups.size() > 1)
@@ -7889,9 +7966,6 @@ static bool CreateSelector(bool shiftHeld)
     ZeroMemory(&input, sizeof(INPUT));
     SendInput(1, &input, sizeof(INPUT));
 
-    ShowWindow(g_selector, SW_SHOWNOACTIVATE);
-    UpdateWindow(g_selector);
-    UpdateSelectorSurfaceTransform();
     if (frostedBackdropReady)
     {
         g_frostedBackdrop->SetOpacity(g_sceneOpacity);
@@ -7900,6 +7974,10 @@ static bool CreateSelector(bool shiftHeld)
             GetSelectorCornerRadiusPx(g_runtimeSelectorWidth,
                                       g_runtimeSelectorHeight));
     }
+    ShowWindow(g_selector, SW_SHOWNOACTIVATE);
+    InvalidateRect(g_selector, nullptr, FALSE);
+    UpdateWindow(g_selector);
+    UpdateSelectorSurfaceTransform();
 
     g_selectorOpening = false;
     BeginUiThreadBoost();
@@ -7945,11 +8023,10 @@ static void HideSelectorForSession()
     g_frameSlot = -1;
     g_frameAnimating = false;
     g_frameTravel = false;
-    g_frostedBackdrop->Hide();
+    g_frostedBackdrop->HideWith(g_selector);
 
     UnregisterAllThumbnails();
     ClearCompositionSurface();
-    ShowWindow(g_selector, SW_HIDE);
     if (g_selectorFocusTaken)
     {
         SetWindowLongPtrW(g_selector, GWL_EXSTYLE,
@@ -8896,10 +8973,10 @@ static void UiHandleSettingsChanged()
     }
     if (g_selector && IsWindow(g_selector))
     {
-        if (IsSelectorActive() && IsFrostedBackgroundActive() &&
-            !IsSelectionExpansionActive())
+        if (IsSelectorActive() && !IsSelectionExpansionActive())
         {
-            if (g_frostedBackdrop->Prepare(g_selector, g_frostedBlurAmount))
+            if (g_frostedBackdrop->Prepare(g_selector, g_frostedBlurAmount,
+                                           IsFrostedBackgroundActive()))
             {
                 g_frostedBackdrop->SetOpacity(g_sceneOpacity);
                 g_frostedBackdrop->SyncGeometry(
