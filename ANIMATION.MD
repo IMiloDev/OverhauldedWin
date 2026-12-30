@@ -7,7 +7,7 @@ Times are for **Animation speed: 100%**. A higher speed shortens them, except wh
 
 ### Opening and closing
 
-Set by **Background and selector animation style**. The whole selector scales and fades as one piece.
+Set by **Background and selector animation style**. The whole selector scales and fades as one piece. 
 
 | Cinematic | Linear | Rct | Bouncy |
 |---|---|---|---|
